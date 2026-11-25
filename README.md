@@ -206,6 +206,29 @@ pane inventory, even when the attention snapshot omits them. Other emitters
 that don't emit anything still surface through Zellij's bell/notification/
 prompt-marker detection.
 
+### Claude Code on Windows
+
+On Windows, Claude Code does not report its state to Zellij: it reports only
+after Zellij answers its capability probe, and that answer does not get back
+through ConPTY (`claude --debug` logs `programStatus=no (probe: no reply to
+OSC 7501 ; ?)`). `contrib/claude-zellij-status.py` sends the same reports from
+Claude Code hooks. Copy it to `~/.claude/hooks/` and add to
+`~/.claude/settings.json`:
+
+```json
+"hooks": {
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py working"}]}],
+  "PostToolUse":      [{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py working"}]}],
+  "PermissionRequest":[{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py blocked"}]}],
+  "Notification":     [{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py notify"}]}],
+  "Stop":             [{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py done"}]}],
+  "StopFailure":      [{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py error"}]}],
+  "SessionEnd":       [{"hooks": [{"type": "command", "command": "python -I ~/.claude/hooks/claude-zellij-status.py clear"}]}]
+}
+```
+
+The script does nothing outside Zellij or off Windows.
+
 ## Status / roadmap
 
 - [x] Event-driven rendering, cross-session jump, click navigation
