@@ -1,5 +1,6 @@
 mod host;
 mod model;
+mod palette;
 mod render;
 mod status;
 #[cfg(test)]
@@ -14,9 +15,6 @@ use crate::model::Rail;
 #[derive(Default)]
 struct AttentionRail {
     state: Rail,
-    /// From the `selectable` configuration key: keep the pane focusable
-    /// after permissions are granted so j/k/Enter reach it.
-    selectable: bool,
 }
 
 impl AttentionRail {
@@ -29,7 +27,7 @@ impl AttentionRail {
 
 impl ZellijPlugin for AttentionRail {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
-        self.selectable = configuration
+        self.state.selectable = configuration
             .get("selectable")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
         self.state.own_plugin_id = Some(get_plugin_ids().plugin_id);
@@ -42,11 +40,16 @@ impl ZellijPlugin for AttentionRail {
         ]);
         subscribe(&[
             // Attention comes from global snapshots and pane deltas; local
-            // pane/tab manifests also keep idle agents visible without polling.
+            // pane/tab manifests keep idle agents visible without polling;
+            // SessionUpdate lists sessions that did not answer the attention
+            // query, and exited ones.
             EventType::GlobalAttentionUpdate,
             EventType::PaneAttentionChanged,
             EventType::TabUpdate,
             EventType::PaneUpdate,
+            EventType::SessionUpdate,
+            EventType::ModeUpdate,
+            EventType::Visible,
             EventType::PermissionRequestResult,
             EventType::Mouse,
             EventType::Key,
@@ -55,58 +58,22 @@ impl ZellijPlugin for AttentionRail {
     }
 
     fn update(&mut self, event: Event) -> bool {
-        let redraw = match event {
-            Event::PermissionRequestResult(status) => match status {
-                PermissionStatus::Granted => {
-                    self.state.permission_denied = false;
-                    if !self.selectable {
-                        // The rail is glance-and-click; keep it out of focus
-                        // cycling so pane navigation skips it.
-                        set_selectable(false);
-                    }
-                    true
-                }
-                PermissionStatus::Denied => {
-                    // Stays selectable so the user can focus it to reload.
-                    self.state.permission_denied = true;
-                    true
-                }
-            },
-            Event::GlobalAttentionUpdate(global) => {
-                self.state.set_global_attention(global);
-                true
-            }
-            Event::PaneAttentionChanged(pane_id, attention) => {
-                self.state.update_pane_attention(pane_id, attention);
-                true
-            }
-            Event::TabUpdate(tabs) => {
-                self.state.set_tabs(tabs);
-                true
-            }
-            Event::PaneUpdate(panes) => {
-                self.state.set_panes(panes);
-                true
-            }
-            Event::Mouse(mouse) => self.state.handle_mouse(mouse),
-            Event::Key(key) => self.state.handle_key(&key),
-            Event::Timer(_) => self.state.on_timer(),
-            _ => false,
-        };
+        let redraw = self.state.handle_event(event, host::now_ms());
         self.flush_host_actions();
         redraw
     }
 
     fn pipe(&mut self, pipe_message: PipeMessage) -> bool {
-        let redraw = self.state.handle_pipe(&pipe_message.name);
+        let redraw = self.state.handle_pipe(&pipe_message.name, host::now_ms());
         self.flush_host_actions();
         redraw
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
-        let out = render::render(&mut self.state, rows, cols);
-        // No trailing newline: the render already fills exactly `rows`
-        // lines, and an extra one would scroll the header out of view.
+        let out = self.state.frame(rows, cols, host::now_ms());
+        self.flush_host_actions();
+        // No trailing newline: the frame already fills exactly `rows` lines,
+        // and an extra one would scroll the first row out of view.
         print!("{out}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }

@@ -1,8 +1,4 @@
-//! Shared attention-status helpers and the rail's palette.
-//!
-//! Colors use the terminal's own 16-color palette (bright red / green /
-//! yellow / cyan, dim, bold) instead of fixed truecolor, so the rail adapts
-//! to dark and light terminal themes alike.
+//! Attention-status and app-identity vocabulary shared by state and render.
 
 use zellij_tile::prelude::*;
 
@@ -19,18 +15,25 @@ pub fn status_rank(status: &AttentionStatus) -> u8 {
     }
 }
 
-/// Glyph and 16-color code for an attention status.
-pub fn status_glyph(status: &AttentionStatus) -> (&'static str, &'static str) {
+/// Frames of the animated working glyph, one per second.
+pub const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+
+/// Glyph for a status. `frame` animates the working glyph.
+pub fn status_glyph(status: AttentionStatus, frame: usize) -> &'static str {
     match status {
-        AttentionStatus::NeedsYou => ("◉", C_NEEDS),
-        AttentionStatus::Failed => ("✗", C_FAILED),
-        AttentionStatus::Done => ("✓", C_DONE),
-        AttentionStatus::Working => ("▸", C_WORK),
-        AttentionStatus::Quiet => ("◌", DIM),
-        AttentionStatus::NewOutput => ("✚", C_NEW_OUT),
-        AttentionStatus::Idle => ("·", DIM),
+        AttentionStatus::NeedsYou => "●",
+        AttentionStatus::Failed => "×",
+        AttentionStatus::Done => "✓",
+        AttentionStatus::Working => SPINNER[frame % SPINNER.len()],
+        AttentionStatus::Quiet => "◌",
+        AttentionStatus::NewOutput => "✚",
+        AttentionStatus::Idle => "○",
     }
 }
+
+/// Glyph for a session whose attention state is not known: it is running
+/// but did not answer the cross-session attention query.
+pub const UNKNOWN_GLYPH: &str = "·";
 
 /// Short human label for a status.
 pub fn status_label(status: &AttentionStatus) -> &'static str {
@@ -45,20 +48,45 @@ pub fn status_label(status: &AttentionStatus) -> &'static str {
     }
 }
 
-// --- palette: terminal-default colors, theme-adaptive ---
+/// Known agent programs, which get their own icon and colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppKind {
+    Claude,
+    Pi,
+    Codex,
+    OpenCode,
+    Gemini,
+    /// An agent that reports its status but is not one of the above.
+    Other,
+    /// A pane that reports no status of its own (e.g. a failed command).
+    Pane,
+}
 
-pub const DIM: &str = "\u{1b}[2m";
-pub const BOLD: &str = "\u{1b}[1m";
-pub const RESET: &str = "\u{1b}[0m";
+impl AppKind {
+    pub fn of(app: Option<&str>) -> AppKind {
+        let Some(app) = app else {
+            return AppKind::Pane;
+        };
+        let name = app.trim().to_ascii_lowercase();
+        let first = name.split([' ', '-', '_', '/']).next().unwrap_or("");
+        match first {
+            "claude" => AppKind::Claude,
+            "pi" => AppKind::Pi,
+            "codex" => AppKind::Codex,
+            "opencode" => AppKind::OpenCode,
+            "gemini" | "agy" | "antigravity" => AppKind::Gemini,
+            _ => AppKind::Other,
+        }
+    }
 
-/// Bright red — needs you, failed.
-pub const C_NEEDS: &str = "\u{1b}[91m";
-pub const C_FAILED: &str = "\u{1b}[91m";
-/// Bright green — done.
-pub const C_DONE: &str = "\u{1b}[92m";
-/// Bright yellow — working.
-pub const C_WORK: &str = "\u{1b}[93m";
-/// Bright cyan — new output, foreign sessions.
-pub const C_NEW_OUT: &str = "\u{1b}[96m";
-/// Magenta — the rail's title accent.
-pub const C_ACCENT: &str = "\u{1b}[35m";
+    pub fn icon(self) -> &'static str {
+        match self {
+            AppKind::Claude => "✻",
+            AppKind::Pi => "π",
+            AppKind::Codex => "⊙",
+            AppKind::OpenCode => "▣",
+            AppKind::Gemini => "✦",
+            AppKind::Other | AppKind::Pane => "•",
+        }
+    }
+}

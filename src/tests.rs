@@ -1,22 +1,20 @@
-//! Regression tests for the attention rail.
+//! Tests for the attention rail.
 //!
 //! These run on the host target (`cargo test`): zellij-tile's shim is a
-//! no-op outside wasm32, so state and rendering can be exercised directly.
-//!
-//! Locked-down behaviors (each traces back to a reviewed bug):
-//! - hit rows map to the *rendered* pane rows (the P0 offset bug)
-//! - the render fills exactly `rows` lines of exactly `cols` width
-//! - at the narrow fit boundary, context is dropped before the identity is
-//!   truncated, and a kept context always has a gap before it
-//! - completed agents are remembered; a reporting agent keeps its identity
-//!   in later snapshots
-//! - the AGENTS count only counts known agents
+//! no-op outside wasm32, so state, events and rendering are exercised
+//! directly through `Rail`.
+
+use std::time::Duration;
 
 use zellij_tile::prelude::*;
 
 use crate::host::HostAction;
 use crate::model::{most_urgent, reveal_scroll, Entry, Hit, Rail, RailCommand};
+use crate::palette::{luminance, rgb_of, Palette};
 use crate::render;
+
+/// A fixed wall-clock time, so ages and spinner frames are deterministic.
+const NOW: u64 = 1_700_000_000_000;
 
 // ---------------------------------------------------------------- fixtures
 
@@ -34,6 +32,10 @@ fn attention(
         attention.detail.app = Some(app.to_string());
     }
     attention
+}
+
+fn agent_attention(status: AttentionStatus, app: &str) -> PaneAttention {
+    attention(status, Some(AttentionSource::ProgramStatus), Some(app), "")
 }
 
 fn remembered_done() -> PaneAttention {
@@ -58,27 +60,54 @@ fn item(pane: u32, tab: &str, title: &str, attention: PaneAttention) -> (String,
     ("main".to_string(), it)
 }
 
-fn session_attention() -> SessionAttention {
-    SessionAttention::default()
+fn agent(pane: u32, app: &str, status: AttentionStatus) -> (String, AttentionItem) {
+    item(pane, "Tab #1", &format!("t{pane}"), agent_attention(status, app))
+}
+
+fn in_session(session: &str, (_, mut it): (String, AttentionItem)) -> (String, AttentionItem) {
+    it.tab_id = 1;
+    (session.to_string(), it)
+}
+
+fn session_attention(counts: AttentionCounts) -> SessionAttention {
+    SessionAttention {
+        status: counts.highest_counted(),
+        counts,
+        ..SessionAttention::default()
+    }
 }
 
 fn global(items: Vec<(String, AttentionItem)>) -> GlobalAttention {
+    let mut sessions: Vec<String> = vec!["main".to_string()];
+    for (session, _) in &items {
+        if !sessions.contains(session) {
+            sessions.push(session.clone());
+        }
+    }
     let mut g = GlobalAttention::default();
     g.current_session = "main".to_string();
-    g.sessions = vec![GlobalSessionAttention {
-        name: "main".to_string(),
-        is_current: true,
-        attention: session_attention(),
-    }];
+    g.sessions = sessions
+        .iter()
+        .map(|name| {
+            let mut counts = AttentionCounts::default();
+            for (session, it) in &items {
+                if session == name {
+                    counts.add(&it.attention);
+                }
+            }
+            GlobalSessionAttention {
+                name: name.clone(),
+                is_current: name == "main",
+                attention: session_attention(counts),
+            }
+        })
+        .collect();
     g.items = items
         .into_iter()
-        .map(|(session, item)| {
-            let is_current = session == "main";
-            GlobalAttentionItem {
-                session,
-                is_current,
-                item,
-            }
+        .map(|(session, item)| GlobalAttentionItem {
+            is_current: session == "main",
+            session,
+            item,
         })
         .collect();
     g
@@ -86,11 +115,19 @@ fn global(items: Vec<(String, AttentionItem)>) -> GlobalAttention {
 
 fn rail_with(items: Vec<(String, AttentionItem)>) -> Rail {
     let mut rail = Rail::default();
-    rail.set_global_attention(global(items));
+    rail.handle_event(Event::GlobalAttentionUpdate(global(items)), NOW);
     rail
 }
 
-/// Strip SGR/escape sequences for width assertions.
+fn session_info(name: &str, current: bool) -> SessionInfo {
+    SessionInfo {
+        name: name.to_string(),
+        is_current_session: current,
+        ..SessionInfo::default()
+    }
+}
+
+/// Strip SGR/escape sequences.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -112,398 +149,591 @@ fn display_width(s: &str) -> usize {
     graphemes::display_width(&strip_ansi(s))
 }
 
-fn rendered_lines(out: &str) -> Vec<&str> {
-    out.split('\n').collect()
+fn frame(rail: &mut Rail, rows: usize, cols: usize) -> Vec<String> {
+    let out = rail.frame(rows, cols, rail.now_ms.max(NOW));
+    out.split('\n').map(str::to_string).collect()
 }
 
-// ------------------------------------------------------------------- tests
+fn plain(lines: &[String]) -> Vec<String> {
+    lines.iter().map(|l| strip_ansi(l)).collect()
+}
 
-/// The render must fill exactly `rows` lines, each exactly `cols` wide, with
-/// the box closing at the bottom (regression: the trailing-newline bug that
-/// scrolled the header away, and the floating-card layout).
-#[test]
-fn render_fills_exact_height_and_width() {
-    let mut rail = rail_with(vec![item(
-        1,
-        "Tab #1",
-        "π",
-        attention(
-            AttentionStatus::Working,
-            Some(AttentionSource::ProgramStatus),
-            Some("pi"),
-            "refactoring",
-        ),
-    )]);
-    let out = render::render(&mut rail, 39, 30);
-    let lines = rendered_lines(&out);
-    assert_eq!(lines.len(), 39, "must render exactly `rows` lines");
+fn assert_exact(lines: &[String], rows: usize, cols: usize) {
+    assert_eq!(lines.len(), rows, "{rows}x{cols}: exactly `rows` lines");
     for (i, line) in lines.iter().enumerate() {
         assert_eq!(
             display_width(line),
-            30,
-            "line {i} must be exactly `cols` wide: {line:?}"
+            cols,
+            "{rows}x{cols}: line {i} must be exactly `cols` wide: {:?}",
+            strip_ansi(line)
         );
     }
-    assert!(
-        strip_ansi(lines[0]).starts_with("╭─ zellij"),
-        "header on the first row"
-    );
-    assert!(
-        strip_ansi(lines[38]).starts_with("╰─"),
-        "footer on the last row"
-    );
 }
 
-/// A click on the row where an agent renders must resolve to that agent's
-/// hit (regression: hits stored body-relative, clicks pane-relative).
-#[test]
-fn hit_rows_match_rendered_rows() {
+/// A representative rail: three running sessions (one never answered the
+/// attention query), an exited one, and agents in several states.
+fn sample_rail() -> Rail {
+    let mut blocked = agent_attention(AttentionStatus::NeedsYou, "claude");
+    blocked.detail.kind = Some(BlockedKind::Permission);
+    blocked.since_ms = NOW - 4 * 60_000;
+    let mut working = attention(
+        AttentionStatus::Working,
+        Some(AttentionSource::ProgramStatus),
+        Some("pi"),
+        "refactoring the parser",
+    );
+    working.since_ms = NOW - 30_000;
+    let mut done = agent_attention(AttentionStatus::Done, "codex");
+    done.since_ms = NOW - 2 * 3_600_000;
+    let mut failed = attention(AttentionStatus::Failed, None, None, "");
+    failed.detail.exit_code = Some(101);
+    failed.since_ms = NOW - 12 * 60_000;
+    let mut opencode = agent_attention(AttentionStatus::Idle, "opencode");
+    opencode.since_ms = NOW - 3 * 86_400_000;
     let mut rail = rail_with(vec![
-        item(
-            1,
-            "Tab #1",
-            "t1",
-            attention(
-                AttentionStatus::Working,
-                Some(AttentionSource::ProgramStatus),
-                Some("pi"),
-                "",
-            ),
-        ),
-        item(
-            2,
-            "Tab #1",
-            "t2",
-            attention(
-                AttentionStatus::NeedsYou,
-                Some(AttentionSource::ProgramStatus),
-                Some("claude"),
-                "",
-            ),
-        ),
+        item(1, "Tab #2", "claude", blocked),
+        item(2, "Tab #1", "pi", working),
+        in_session("kilnworks", item(3, "review", "codex", done)),
+        item(4, "Tab #1", "cargo test", failed),
+        in_session("kilnworks", item(5, "Tab #1", "oc", opencode)),
     ]);
-    let out = render::render(&mut rail, 39, 30);
-    let lines = rendered_lines(&out);
+    rail.handle_event(
+        Event::SessionUpdate(
+            vec![
+                session_info("main", true),
+                session_info("kilnworks", false),
+                session_info("dotfiles", false),
+            ],
+            vec![("old-project".to_string(), Duration::from_secs(3600))],
+        ),
+        NOW,
+    );
+    rail
+}
 
-    // Find the rendered row of each agent identity.
-    let pi_row = lines
-        .iter()
-        .position(|l| strip_ansi(l).contains("pi"))
-        .expect("pi row rendered");
-    let claude_row = lines
-        .iter()
-        .position(|l| strip_ansi(l).contains("claude"))
-        .expect("claude row rendered");
+// ------------------------------------------------------------------ layout
 
-    // Both rows must carry the matching hit at exactly that row.
-    let hit_pane = |row: usize| -> Option<PaneId> {
-        rail.hits
+/// Every layout fills exactly `rows` lines of exactly `cols` columns.
+#[test]
+fn render_fills_exact_rows_and_cols() {
+    let mut rail = sample_rail();
+    for (rows, cols) in [
+        (24, 30),
+        (39, 30),
+        (16, 40),
+        (8, 30),
+        (7, 30),
+        (3, 20),
+        (24, 11),
+        (24, 4),
+        (2, 3),
+        (1, 1),
+    ] {
+        let lines = frame(&mut rail, rows, cols);
+        assert_exact(&lines, rows, cols);
+    }
+    let mut themed = sample_rail();
+    themed.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
+    assert_exact(&frame(&mut themed, 24, 30), 24, 30);
+}
+
+/// The full layout: sessions on top, a rule, agents below, no box and no
+/// summary line.
+#[test]
+fn full_layout_has_two_sections_and_no_chrome() {
+    let mut rail = sample_rail();
+    let lines = plain(&frame(&mut rail, 24, 30));
+    assert_eq!(lines[0].trim(), "Sessions");
+    let rule = lines
+        .iter()
+        .position(|l| l.chars().all(|c| c == '─'))
+        .expect("a full-width rule");
+    assert!(lines[rule + 1].trim_start().starts_with("Agents"));
+    assert!(lines[rule + 1].trim_end().ends_with('4'), "agent count: {}", lines[rule + 1]);
+    for line in &lines {
+        assert!(!line.contains('╭') && !line.contains('│') && !line.contains('╰'));
+    }
+    assert!(lines[23].contains("click to jump"), "footer hint: {:?}", lines[23]);
+}
+
+/// Prints the 30×24 frame (`cargo test mock -- --nocapture`).
+#[test]
+fn mock_30x24() {
+    let mut rail = sample_rail();
+    let lines = plain(&frame(&mut rail, 24, 30));
+    println!("┌{}┐", "─".repeat(30));
+    for line in &lines {
+        println!("│{line}│");
+    }
+    println!("└{}┘", "─".repeat(30));
+}
+
+/// Agent rows: icon and name, muted location, age and status glyph at the
+/// right edge; a second row only when there is a message.
+#[test]
+fn agent_rows_show_identity_location_age_and_status() {
+    let mut rail = sample_rail();
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let row = |needle: &str| {
+        lines
             .iter()
-            .find(|(y, _, _, _)| *y == row)
-            .and_then(|(_, _, _, hit)| match hit {
-                Hit::Item { pane_id, .. } => Some(*pane_id),
-                _ => None,
-            })
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} rendered: {lines:#?}"))
     };
-    assert_eq!(hit_pane(pi_row), Some(PaneId::Terminal(1)));
-    assert_eq!(hit_pane(claude_row), Some(PaneId::Terminal(2)));
+    let claude = row("✻ claude");
+    assert!(lines[claude].contains("#2"), "{}", lines[claude]);
+    assert!(lines[claude].trim_end().ends_with("4m ●"), "{}", lines[claude]);
+    assert_eq!(lines[claude + 1].trim(), "permission?");
 
-    // No hit may be registered on the chrome rows (header, counts, spacer)
-    // or the footer.
-    for (y, _, _, _) in &rail.hits {
-        assert!(*y >= 3, "hit on chrome row {y}");
-        assert!(*y < 38, "hit on footer row {y}");
-    }
+    let pi = row("π pi");
+    assert!(lines[pi].trim_end().ends_with("now ◐"), "{}", lines[pi]);
+    assert_eq!(lines[pi + 1].trim(), "refactoring the parser");
 
-    // Clicking the rendered row resolves through the mouse path too.
-    let mut rail2 = rail_with(vec![
-        item(
-            1,
-            "Tab #1",
-            "t1",
-            attention(
-                AttentionStatus::Working,
-                Some(AttentionSource::ProgramStatus),
-                Some("pi"),
-                "",
-            ),
-        ),
-        item(
-            2,
-            "Tab #1",
-            "t2",
-            attention(
-                AttentionStatus::NeedsYou,
-                Some(AttentionSource::ProgramStatus),
-                Some("claude"),
-                "",
-            ),
-        ),
-    ]);
-    let out2 = render::render(&mut rail2, 39, 30);
-    let lines2 = rendered_lines(&out2);
-    let claude_row2 = lines2
-        .iter()
-        .position(|l| strip_ansi(l).contains("claude"))
-        .unwrap();
-    let handled = rail2.handle_mouse(Mouse::LeftClick(claude_row2 as isize, 5));
-    assert!(handled, "click on the claude row must act");
+    let codex = row("⊙ codex");
+    assert!(lines[codex].contains("kilnworks"), "foreign session shown");
+    assert!(lines[codex].trim_end().ends_with("2h ✓"));
+    assert!(!lines[codex + 1].starts_with("   "), "no message row for codex");
+
+    let failed = row("• cargo test");
+    assert!(lines[failed].trim_end().ends_with("12m ×"));
+    assert_eq!(lines[failed + 1].trim(), "exit 101");
 }
 
-/// Long pane context must yield to the agent identity in the Herdr-style
-/// two-line row. Duplicate panes retain a pane tag in context when it cannot
-/// fit beside the agent identity.
+/// Clicks resolve to the target shown on the clicked row.
 #[test]
-fn narrow_context_preserves_two_line_identity() {
-    let long_identity = "a".repeat(22);
-    let long_tab = "a-very-long-tab-name-that-should-drop";
-    let mut rail = rail_with(vec![
-        item(
-            1,
-            long_tab,
-            "t1",
-            attention(
-                AttentionStatus::Done,
-                Some(AttentionSource::ProgramStatus),
-                Some(&long_identity),
-                "",
-            ),
-        ),
-        item(
-            2,
-            long_tab,
-            "t2",
-            attention(
-                AttentionStatus::Done,
-                Some(AttentionSource::ProgramStatus),
-                Some(&long_identity),
-                "",
-            ),
-        ),
-    ]);
-    let out = render::render(&mut rail, 39, 29); // inner = 27
-    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
+fn hits_land_on_rows_showing_their_target() {
+    let mut rail = sample_rail();
+    let lines = plain(&frame(&mut rail, 24, 30));
+    assert!(!rail.hits.is_empty());
+    for (row, x0, x1, hit) in &rail.hits {
+        assert_eq!((*x0, *x1), (0, 30));
+        let line = &lines[*row];
+        match hit {
+            Hit::Session { name } => assert!(line.contains(name.as_str()), "{row}: {line}"),
+            Hit::Item { pane_id, .. } => {
+                let entry = rail
+                    .entries()
+                    .iter()
+                    .find(|e| e.pane_id == *pane_id)
+                    .unwrap();
+                let full = entry.app.clone().unwrap_or(entry.title.clone());
+                let name: String = full.chars().take(6).collect();
+                let above = &lines[row - 1];
+                assert!(
+                    line.contains(&name) || above.contains(&name),
+                    "{row}: {line} for {name}"
+                );
+            }
+        }
+    }
+    let dotfiles = lines.iter().position(|l| l.contains("dotfiles")).unwrap();
+    rail.handle_event(Event::Mouse(Mouse::LeftClick(dotfiles as isize, 3)), NOW);
+    assert_eq!(rail.pending.last(), Some(&HostAction::SwitchSession("dotfiles".into())));
 
-    let label_rows: Vec<usize> = plain
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.contains(&long_identity))
-        .map(|(i, _)| i)
+    let main = lines.iter().position(|l| l.contains("main")).unwrap();
+    rail.pending.clear();
+    rail.handle_event(Event::Mouse(Mouse::LeftClick(main as isize, 3)), NOW);
+    assert!(rail.pending.is_empty(), "clicking the current session does nothing");
+}
+
+/// Too short for sections: one row per agent. Too narrow: a glyph strip.
+#[test]
+fn small_panes_degrade() {
+    let mut rail = sample_rail();
+    let lines = plain(&frame(&mut rail, 5, 30));
+    assert!(lines[0].contains("claude"), "most urgent first: {lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("Sessions")));
+    assert_eq!(rail.hits.len(), 5);
+
+    let lines = plain(&frame(&mut rail, 12, 6));
+    assert_eq!(lines[0], " 1●   ", "numbered session glyphs");
+    assert!(lines.iter().any(|l| l == "──────"));
+    assert!(lines.iter().any(|l| l.starts_with(" ✻●")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with(" π◐")));
+}
+
+/// The current session sits first on a background band with a bold name;
+/// others are plain text.
+#[test]
+fn current_session_has_band_and_bold_name() {
+    let mut rail = sample_rail();
+    rail.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
+    let band = rail.palette.band.clone().unwrap();
+    let lines = frame(&mut rail, 24, 30);
+    assert!(strip_ansi(&lines[1]).contains("main"));
+    assert!(lines[1].contains(&band), "current row banded");
+    assert!(lines[1].contains(";1m"), "current name bold");
+    let other = lines.iter().position(|l| strip_ansi(l).contains("dotfiles")).unwrap();
+    assert!(!lines[other].contains(&band));
+    assert!(!lines[other].contains(";1m"));
+}
+
+/// The keyboard cursor uses a stronger band than the current row and is
+/// scrolled into view.
+#[test]
+fn cursor_band_is_rendered_and_revealed() {
+    let items = (1..=12)
+        .map(|pane| agent(pane, &format!("agent{pane:02}"), AttentionStatus::Working))
         .collect();
-    assert_eq!(
-        label_rows.len(),
-        2,
-        "both duplicate identities render fully"
+    let mut rail = rail_with(items);
+    rail.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
+    frame(&mut rail, 12, 30);
+    rail.run_command(RailCommand::Prev);
+    let lines = frame(&mut rail, 12, 30);
+    let cursor = rail.palette.cursor.clone();
+    assert_ne!(Some(cursor.clone()), rail.palette.band);
+    let row = lines
+        .iter()
+        .position(|l| strip_ansi(l).contains("agent12"))
+        .expect("last entry scrolled into view");
+    assert!(lines[row].contains(&cursor));
+    assert_eq!(lines.iter().filter(|l| l.contains(&cursor)).count(), 1);
+    assert!(rail.agents_scroll > 0);
+    assert!(!lines.iter().any(|l| l.contains("\u{1b}[7m")), "no reverse video");
+}
+
+/// A section that overflows draws a thin scrollbar in its last column.
+#[test]
+fn scrollbar_only_on_overflow() {
+    let items = (1..=20)
+        .map(|pane| agent(pane, "pi", AttentionStatus::Idle))
+        .collect();
+    let mut rail = rail_with(items);
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let (top, bottom) = rail.agents_area;
+    assert!((top + 1..bottom).all(|r| lines[r].ends_with('▕')), "{lines:#?}");
+    assert!((1..rail.sessions_area.1).all(|r| !lines[r].ends_with('▕')));
+
+    rail.handle_event(Event::Mouse(Mouse::Hover(top as isize + 2, 3)), NOW);
+    rail.handle_event(Event::Mouse(Mouse::ScrollDown(100)), NOW);
+    assert_eq!(rail.agents_scroll, rail.agents_max_scroll, "clamped");
+}
+
+// ---------------------------------------------------------------- sessions
+
+/// Sessions come from SessionUpdate, merged by name with attention data;
+/// sessions without attention data show the unknown dot.
+#[test]
+fn sessions_merge_from_session_update() {
+    let mut rail = rail_with(vec![in_session(
+        "kilnworks",
+        agent(1, "pi", AttentionStatus::Working),
+    )]);
+    rail.handle_event(
+        Event::SessionUpdate(
+            vec![
+                session_info("zeta", false),
+                session_info("main", true),
+                session_info("kilnworks", false),
+            ],
+            vec![],
+        ),
+        NOW,
     );
-    for (index, label_row) in label_rows.iter().enumerate() {
-        assert!(plain[*label_row].contains(&long_identity));
-        let context = &plain[label_row - 1];
-        assert!(
-            context.contains("main"),
-            "session context retained: {context}"
-        );
-        assert!(
-            context.contains(&format!("p{}", index + 1)),
-            "pane id retained: {context}"
-        );
-        assert!(
-            !context.contains("very-long-tab"),
-            "low-priority tab dropped: {context}"
-        );
-        assert!(
-            context.contains(" · p"),
-            "context pieces are visibly separated: {context}"
-        );
+    let rows = rail.session_rows();
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["main", "kilnworks", "zeta"]);
+    assert!(rows[1].attention.is_some());
+    assert!(rows[2].attention.is_none(), "zeta never answered");
+
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let zeta = lines.iter().find(|l| l.contains("zeta")).unwrap();
+    assert!(zeta.starts_with(" · zeta"), "{zeta}");
+    let kiln = lines.iter().find(|l| l.contains("kilnworks")).unwrap();
+    assert!(kiln.starts_with(" ◐ kilnworks"), "{kiln}");
+    assert!(kiln.trim_end().ends_with("◆1"), "{kiln}");
+}
+
+/// The current session is known from SessionUpdate alone.
+#[test]
+fn session_update_alone_names_the_current_session() {
+    let mut rail = Rail::default();
+    rail.handle_event(
+        Event::SessionUpdate(vec![session_info("solo", true)], vec![]),
+        NOW,
+    );
+    assert_eq!(rail.current_session, "solo");
+    assert!(rail.session_rows()[0].current);
+}
+
+/// Exited sessions are listed under a muted "exited" group, most recent
+/// first, and clicking one resurrects it.
+#[test]
+fn resurrectable_sessions_are_listed_and_clickable() {
+    let mut rail = rail_with(vec![]);
+    rail.handle_event(
+        Event::SessionUpdate(
+            vec![session_info("main", true)],
+            vec![
+                ("older".to_string(), Duration::from_secs(9000)),
+                ("recent".to_string(), Duration::from_secs(60)),
+                ("main".to_string(), Duration::from_secs(1)),
+            ],
+        ),
+        NOW,
+    );
+    assert_eq!(rail.resurrectable, ["recent", "older"], "live names excluded");
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let header = lines.iter().position(|l| l.trim() == "exited").unwrap();
+    assert!(lines[header + 1].contains("↺ recent"));
+    assert!(lines[header + 2].contains("↺ older"));
+    rail.handle_event(Event::Mouse(Mouse::LeftClick(header as isize + 2, 4)), NOW);
+    assert_eq!(rail.pending.last(), Some(&HostAction::SwitchSession("older".into())));
+}
+
+// ----------------------------------------------------------------- palette
+
+/// Without a ModeUpdate the rail uses the 16-colour palette; a theme
+/// replaces it with theme-derived colours and visible bands.
+#[test]
+fn palette_falls_back_to_ansi_until_a_theme_arrives() {
+    let mut rail = sample_rail();
+    assert_eq!(rail.palette, Palette::ansi());
+    let lines = frame(&mut rail, 24, 30);
+    assert!(lines.iter().any(|l| l.contains(";91m")), "ANSI red for needs-you");
+
+    rail.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
+    assert!(rail.palette.text.starts_with("38;2;"));
+    assert!(rail.palette.band.as_deref().unwrap().starts_with("48;2;"));
+    let lines = frame(&mut rail, 24, 30);
+    assert!(!lines.iter().any(|l| l.contains(";91m")));
+}
+
+fn bg_rgb(param: &str) -> (u8, u8, u8) {
+    let parts: Vec<u8> = param
+        .trim_start_matches("48;2;")
+        .split(';')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    (parts[0], parts[1], parts[2])
+}
+
+/// Bands blend from the theme background toward its foreground, so they are
+/// lighter on dark themes, darker on light ones, and the cursor band is a
+/// step stronger than the current-row band.
+#[test]
+fn bands_follow_dark_and_light_themes() {
+    for (fg, bg) in [((220, 220, 220), (20, 20, 30)), ((30, 30, 30), (250, 250, 245))] {
+        let mut styling = Styling::default();
+        styling.text_unselected.base = PaletteColor::Rgb(fg);
+        styling.text_unselected.background = PaletteColor::Rgb(bg);
+        let palette = Palette::from_styling(&styling);
+        let band = bg_rgb(palette.band.as_deref().unwrap());
+        let cursor = bg_rgb(&palette.cursor);
+        let l_bg = luminance(rgb_of(PaletteColor::Rgb(bg)));
+        let (l_band, l_cursor) = (luminance(band), luminance(cursor));
+        assert!((l_band - l_bg).abs() >= 0.04, "band visible");
+        assert!((l_cursor - l_band).abs() >= 0.04, "cursor stronger than band");
+        if l_bg < 0.5 {
+            assert!(l_bg < l_band && l_band < l_cursor);
+        } else {
+            assert!(l_bg > l_band && l_band > l_cursor);
+        }
     }
 }
 
+/// Status colours configured for Zellij's attention badges win.
 #[test]
-fn current_session_rows_are_highlighted() {
-    let mut rail = rail_with(vec![]);
-    rail.sessions[0].attention.counts.working = 1;
-    rail.sessions.push(GlobalSessionAttention {
-        name: "other".to_string(),
-        is_current: false,
-        attention: SessionAttention::default(),
-    });
-
-    let out = render::render(&mut rail, 39, 30);
-    let raw_lines = rendered_lines(&out);
-    let plain: Vec<String> = raw_lines.iter().map(|line| strip_ansi(line)).collect();
-    let current = plain
-        .iter()
-        .position(|line| line.contains("main") && line.contains("current"))
-        .expect("current session row rendered");
-    // The marker is a foreground accent in the gutter: no background fill
-    // (fixed or palette) that could clash with a light or dark theme.
-    assert!(
-        plain[current].starts_with("│▌"),
-        "current row carries the gutter accent: {}",
-        plain[current]
-    );
-    assert!(
-        !raw_lines[current].contains("\u{1b}[48;"),
-        "selection uses no background color"
-    );
-    assert!(
-        !raw_lines[current].contains("\u{1b}[7m"),
-        "selection does not invert foreground and background"
-    );
-    assert!(
-        plain[current + 1].starts_with("│▌"),
-        "current session's secondary row shares the accent"
-    );
-
-    let other = plain
-        .iter()
-        .position(|line| line.contains("other"))
-        .expect("other session row rendered");
-    assert!(
-        !plain[other].contains('▌'),
-        "other session is not selected"
-    );
+fn badge_colors_override_status_colours() {
+    let mut g = global(vec![]);
+    g.badge_colors = vec![(AttentionStatus::Failed, [1, 2, 3])];
+    let mut rail = Rail::default();
+    rail.handle_event(Event::GlobalAttentionUpdate(g), NOW);
+    assert_eq!(rail.palette.failed, "38;2;1;2;3");
+    rail.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
+    assert_eq!(rail.palette.failed, "38;2;1;2;3", "kept across theme changes");
 }
 
+// ---------------------------------------------------- timers and redraws
+
+fn armed(rail: &Rail) -> Vec<u32> {
+    rail.pending
+        .iter()
+        .filter_map(|a| match a {
+            HostAction::ArmTimer(ms) => Some(*ms),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A timer is armed only while something on screen changes with time: one
+/// second for a visible working glyph, the next minute boundary for an age
+/// label, nothing at all otherwise or while the tab is hidden.
 #[test]
-fn sessions_stay_top_and_agents_anchor_low() {
-    let mut rail = rail_with(vec![item(
-        1,
-        "api",
-        "π",
-        attention(
-            AttentionStatus::Working,
-            Some(AttentionSource::ProgramStatus),
-            Some("pi"),
-            "refactoring parser",
+fn timers_are_scheduled_only_when_needed() {
+    // Nothing time-based: an agent with no known start, not working.
+    let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Done)]);
+    frame(&mut rail, 24, 30);
+    assert!(armed(&rail).is_empty(), "{:?}", rail.pending);
+
+    // A working agent spins: the next whole second.
+    let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Working)]);
+    rail.now_ms = NOW + 250;
+    frame(&mut rail, 24, 30);
+    assert_eq!(armed(&rail), [750]);
+    assert!(rail.animation.spinner);
+
+    // The timer fires: the frame advances, so a redraw is due, and the next
+    // frame's timer is armed exactly once.
+    rail.pending.clear();
+    assert!(rail.handle_event(Event::Timer(0.75), NOW + 1000));
+    rail.now_ms = NOW + 1000;
+    frame(&mut rail, 24, 30);
+    assert_eq!(armed(&rail), [1000]);
+
+    // Hidden tab: no timers at all.
+    rail.pending.clear();
+    rail.handle_event(Event::Visible(false), NOW + 1500);
+    rail.handle_event(Event::Timer(1.0), NOW + 2000);
+    assert!(armed(&rail).is_empty());
+    assert!(rail.handle_event(Event::Visible(true), NOW + 2100), "shown: redraw");
+
+    // The agent stops working: once redrawn, no spinner timer.
+    let mut idle = agent_attention(AttentionStatus::Idle, "pi");
+    idle.since_ms = 0;
+    rail.handle_event(
+        Event::GlobalAttentionUpdate(global(vec![item(1, "Tab #1", "t1", idle)])),
+        NOW + 3000,
+    );
+    rail.now_ms = NOW + 3000;
+    frame(&mut rail, 24, 30);
+    assert!(!rail.animation.spinner);
+    // The spinner timer armed before the change still fires once; after it,
+    // only the age label of the status change needs waking up for.
+    rail.pending.clear();
+    rail.handle_event(Event::Timer(0.9), NOW + 3000);
+    assert_eq!(armed(&rail).len(), 1, "{:?}", rail.pending);
+    assert!(armed(&rail)[0] >= 59_000, "minute granularity: {:?}", armed(&rail));
+}
+
+/// update() reports a redraw only when the drawn content changes.
+#[test]
+fn no_op_events_do_not_redraw() {
+    let items = vec![agent(1, "pi", AttentionStatus::Done)];
+    let mut rail = rail_with(items.clone());
+    let sessions = || {
+        vec![session_info("main", true), session_info("other", false)]
+    };
+    rail.handle_event(Event::SessionUpdate(sessions(), vec![]), NOW);
+    rail.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
+    frame(&mut rail, 24, 30);
+
+    assert!(!rail.handle_event(Event::GlobalAttentionUpdate(global(items.clone())), NOW));
+    assert!(!rail.handle_event(Event::SessionUpdate(sessions(), vec![]), NOW));
+    assert!(!rail.handle_event(
+        Event::SessionUpdate(sessions(), vec![("gone".into(), Duration::from_secs(5))]),
+        NOW
+    ) || rail.resurrectable == ["gone"]);
+    frame(&mut rail, 24, 30);
+    assert!(
+        !rail.handle_event(
+            Event::SessionUpdate(sessions(), vec![("gone".into(), Duration::from_secs(9))]),
+            NOW
         ),
-    )]);
-    let out = render::render(&mut rail, 39, 30);
-    let raw_lines = rendered_lines(&out);
-    let lines: Vec<String> = raw_lines.iter().map(|line| strip_ansi(line)).collect();
-    let sessions = lines
-        .iter()
-        .position(|line| line.contains("Sessions"))
-        .unwrap();
-    let agents = lines
-        .iter()
-        .position(|line| line.contains("Agents ("))
-        .unwrap();
-    assert!(
-        sessions < 10,
-        "sessions panel remains near the top: {sessions}"
+        "only the exit age changed"
     );
-    assert!(
-        agents > 18,
-        "agents panel begins in the lower section: {agents}"
-    );
-    assert_eq!(agents, rail.agents_panel_start);
+    let mut mode = ModeInfo::default();
+    mode.mode = InputMode::Pane;
+    assert!(!rail.handle_event(Event::ModeUpdate(mode), NOW), "same theme");
+    assert!(!rail.handle_event(Event::Mouse(Mouse::Hover(2, 2)), NOW));
+    assert!(!rail.handle_event(Event::Timer(1.0), NOW));
+    assert!(!rail.handle_event(Event::InputReceived, NOW));
 
-    let context = lines
-        .iter()
-        .position(|line| line.contains("main · api"))
-        .expect("agent context row rendered");
-    let label = &lines[context + 1];
-    assert!(
-        label.contains("pi · refactoring parser"),
-        "agent label row: {label}"
-    );
-    assert!(
-        lines[context].contains("▸"),
-        "status icon belongs to context row"
-    );
-    assert!(
-        raw_lines[context].contains("\u{1b}[2m"),
-        "context row is dim"
-    );
-    assert!(
-        raw_lines[context + 1].contains("\u{1b}[1m"),
-        "agent label row is bold"
-    );
-}
-
-#[test]
-fn scroll_wheel_targets_the_hovered_panel() {
-    let mut rail = rail_with(vec![item(
-        1,
-        "api",
-        "π",
-        attention(
-            AttentionStatus::Working,
-            Some(AttentionSource::ProgramStatus),
-            Some("pi"),
-            "",
+    assert!(rail.handle_event(
+        Event::GlobalAttentionUpdate(global(vec![agent(1, "pi", AttentionStatus::NeedsYou)])),
+        NOW
+    ));
+    frame(&mut rail, 24, 30);
+    assert!(rail.handle_event(
+        Event::SessionUpdate(
+            vec![session_info("main", true), session_info("new", false)],
+            vec![]
         ),
-    )]);
-    render::render(&mut rail, 39, 30);
-
-    let agents_top = rail.agents_panel_start as isize;
-    rail.handle_mouse(Mouse::Hover(agents_top, 0));
-    rail.handle_mouse(Mouse::ScrollDown(1));
-    assert_eq!(rail.agents_scroll, 1);
-    assert_eq!(rail.sessions_scroll, 0);
-
-    rail.handle_mouse(Mouse::Hover(3, 0));
-    rail.handle_mouse(Mouse::ScrollDown(1));
-    assert_eq!(rail.sessions_scroll, 1);
-    assert_eq!(rail.agents_scroll, 1);
+        NOW
+    ));
 }
+
+/// The age shown is the time since the displayed status last changed: the
+/// reported start on first sight, then the moment a change is observed.
+#[test]
+fn elapsed_time_tracks_status_changes() {
+    let mut working = agent_attention(AttentionStatus::Working, "pi");
+    working.since_ms = NOW - 5 * 60_000;
+    let mut rail = rail_with(vec![item(1, "Tab #1", "t", working.clone())]);
+    assert_eq!(rail.entries()[0].since_ms, NOW - 5 * 60_000);
+
+    // Progress reports refresh since_ms without changing status.
+    working.since_ms = NOW - 1000;
+    rail.handle_event(
+        Event::GlobalAttentionUpdate(global(vec![item(1, "Tab #1", "t", working)])),
+        NOW,
+    );
+    assert_eq!(rail.entries()[0].since_ms, NOW - 5 * 60_000, "same status keeps its start");
+
+    // A change without a reported start is stamped when observed.
+    rail.handle_event(
+        Event::GlobalAttentionUpdate(global(vec![agent(1, "pi", AttentionStatus::Done)])),
+        NOW + 10_000,
+    );
+    assert_eq!(rail.entries()[0].since_ms, NOW + 10_000);
+    assert_eq!(render::age_label(NOW + 10_000, NOW + 10_000 + 4 * 60_000 + 5), "4m");
+    assert_eq!(render::age_label(NOW, NOW + 3 * 3_600_000), "3h");
+    assert_eq!(render::age_label(0, NOW), "");
+    assert_eq!(render::next_label_change(NOW, NOW + 90_000), Some(NOW + 120_000));
+}
+
+/// The working glyph animates with time.
+#[test]
+fn working_glyph_spins() {
+    let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Working)]);
+    let mut glyphs = Vec::new();
+    for step in 0..4 {
+        rail.now_ms = NOW + step * 1000;
+        let lines = plain(&frame(&mut rail, 24, 30));
+        let row = lines.iter().find(|l| l.contains("π pi")).unwrap().clone();
+        glyphs.push(row.trim_end().chars().last().unwrap());
+    }
+    glyphs.sort();
+    glyphs.dedup();
+    assert_eq!(glyphs.len(), 4, "four distinct frames");
+}
+
+// ------------------------------------------------------------------- model
 
 /// A completed pane keeps its remembered done state and stays listed; an
 /// agent that stops reporting keeps its identity through the cache.
 #[test]
 fn completions_and_identities_survive_snapshots() {
     let mut rail = rail_with(vec![
-        // Reporting agent.
-        item(
-            1,
-            "Tab #1",
-            "t1",
-            attention(
-                AttentionStatus::Working,
-                Some(AttentionSource::ProgramStatus),
-                Some("pi"),
-                "",
-            ),
-        ),
-        // Completed pane: idle now, done remembered, never reported while
-        // this instance ran.
+        agent(1, "pi", AttentionStatus::Working),
         item(2, "Tab #1", "t2", remembered_done()),
     ]);
-    let entries = rail.sidebar_entries();
-    assert_eq!(entries.len(), 2, "both the agent and the completion listed");
+    let entries = rail.entries();
+    assert_eq!(entries.len(), 2);
     let done = entries
         .iter()
         .find(|e| e.pane_id == PaneId::Terminal(2))
-        .expect("remembered completion retained");
-    assert_eq!(
-        done.status,
-        AttentionStatus::Done,
-        "remembered status shown"
-    );
+        .unwrap();
+    assert_eq!(done.status, AttentionStatus::Done);
     assert!(!done.is_agent, "no invented identity for it");
 
-    // Next snapshot: the agent stopped reporting (idle, no source, no
-    // remembered state) but its pane still exists — the identity cache
-    // must keep it an agent.
     rail.set_global_attention(global(vec![
         item(1, "Tab #1", "t1", PaneAttention::default()),
         item(2, "Tab #1", "t2", remembered_done()),
     ]));
-    let entries = rail.sidebar_entries();
-    let pi = entries
+    let pi = rail
+        .entries()
         .iter()
         .find(|e| e.pane_id == PaneId::Terminal(1))
         .expect("pane 1 still listed (agent via cache)");
-    assert!(pi.is_agent, "identity cache keeps it an agent");
+    assert!(pi.is_agent);
     assert_eq!(pi.app.as_deref(), Some("pi"));
 
-    // A pane that closed (absent from the snapshot) drops from the cache.
     rail.set_global_attention(global(vec![item(2, "Tab #1", "t2", remembered_done())]));
-    let entries = rail.sidebar_entries();
-    assert!(
-        !entries.iter().any(|e| e.pane_id == PaneId::Terminal(1)),
-        "closed pane no longer listed"
-    );
+    assert!(!rail
+        .entries()
+        .iter()
+        .any(|e| e.pane_id == PaneId::Terminal(1)));
 }
 
 /// Idle agents are missing from GlobalAttentionUpdate, so PaneUpdate must
@@ -515,6 +745,7 @@ fn idle_agents_from_pane_updates_stay_visible() {
         position: 0,
         tab_id: 1,
         name: "Tab #1".to_string(),
+        active: true,
         ..TabInfo::default()
     }]);
     let mut idle_agent = PaneAttention::default();
@@ -524,419 +755,89 @@ fn idle_agents_from_pane_updates_stay_visible() {
         id: 7,
         title: "terminal".to_string(),
         attention: idle_agent,
+        is_focused: true,
         ..PaneInfo::default()
     };
     rail.set_panes(PaneManifest {
         panes: [(0, vec![pane])].into_iter().collect(),
     });
 
-    let entries = rail.sidebar_entries();
-    assert_eq!(
-        entries.len(),
-        1,
-        "idle agent appears without an attention item"
-    );
+    let entries = rail.entries();
+    assert_eq!(entries.len(), 1);
     assert!(entries[0].is_agent);
-    assert_eq!(entries[0].app.as_deref(), Some("pi"));
     assert_eq!(entries[0].status, AttentionStatus::Idle);
-    assert_eq!(entries[0].tab_name, "Tab #1");
+    assert!(entries[0].focused, "focused pane in the active tab");
 
-    let out = render::render(&mut rail, 39, 30);
-    let plain = strip_ansi(&out);
-    assert!(plain.contains("Agents (1)"));
-    assert!(plain.contains("pi"));
+    let lines = plain(&frame(&mut rail, 24, 30));
+    assert!(lines.iter().any(|l| l.contains("π pi") && l.contains("#1")));
 
-    // A later PaneUpdate is authoritative for pane liveness.
     rail.set_panes(PaneManifest::default());
-    assert!(
-        rail.sidebar_entries().is_empty(),
-        "closed panes leave the rail"
-    );
+    assert!(rail.entries().is_empty(), "closed panes leave the rail");
 }
 
-/// The AGENTS count counts known agents; urgent non-agent panes join the
-/// list without inflating the count.
+/// The agents count counts known agents; urgent non-agent panes join the
+/// list without inflating it.
 #[test]
 fn agent_count_is_honest() {
-    let mut rail = rail_with(vec![
-        item(
-            1,
-            "Tab #1",
-            "t1",
-            attention(
-                AttentionStatus::Working,
-                Some(AttentionSource::ProgramStatus),
-                Some("pi"),
-                "",
-            ),
-        ),
-        item(
-            2,
-            "Tab #1",
-            "t2",
-            attention(
-                AttentionStatus::Done,
-                Some(AttentionSource::ProgramStatus),
-                Some("pi"),
-                "",
-            ),
-        ),
-        // A non-agent failed command pane.
-        item(
-            3,
-            "Tab #1",
-            "cargo build",
-            attention(AttentionStatus::Failed, None, None, ""),
-        ),
+    let rail = rail_with(vec![
+        agent(1, "pi", AttentionStatus::Working),
+        agent(2, "pi", AttentionStatus::Done),
+        item(3, "Tab #1", "cargo build", attention(AttentionStatus::Failed, None, None, "")),
     ]);
-    let entries = rail.sidebar_entries();
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries.iter().filter(|e: &&Entry| e.is_agent).count(), 2);
-
-    let out = render::render(&mut rail, 39, 30);
-    let plain: Vec<String> = rendered_lines(&out)
-        .into_iter()
-        .map(|l| strip_ansi(l))
-        .collect();
-    assert!(
-        plain.iter().any(|l| l.contains("Agents (2)")),
-        "count reflects known agents only"
-    );
-    let heading = plain
-        .iter()
-        .find(|line| line.contains("Agents (2)"))
-        .unwrap();
-    assert!(
-        !heading.contains('─'),
-        "heading has no trailing rule: {heading}"
-    );
+    assert_eq!(rail.entries().len(), 3);
+    assert_eq!(rail.entries().iter().filter(|e: &&Entry| e.is_agent).count(), 2);
 }
 
-/// A blocked agent that finished an earlier task must show its live
-/// needs-you state, not the stale remembered completion (the reported bug).
+/// A blocked agent that finished an earlier task shows its live state.
 #[test]
-fn blocked_after_done_shows_live_state() {
-    let mut blocked_after_done = PaneAttention::default();
-    blocked_after_done.status = AttentionStatus::NeedsYou;
-    blocked_after_done.source = Some(AttentionSource::ProgramStatus);
-    blocked_after_done.detail.app = Some("claude".to_string());
-    blocked_after_done.remembered = Some(RememberedStatus {
-        status: AttentionStatus::Done,
-        text: String::new(),
-        since_ms: 1,
-    });
-
-    let rail = rail_with(vec![item(1, "Tab #1", "t1", blocked_after_done)]);
-    let entries = rail.sidebar_entries();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(
-        entries[0].status,
-        AttentionStatus::NeedsYou,
-        "live blocked state must win over the remembered completion"
-    );
-
-    // Working after a remembered done is the same rule.
-    let mut working_after_done = PaneAttention::default();
-    working_after_done.status = AttentionStatus::Working;
-    working_after_done.source = Some(AttentionSource::ProgramStatus);
-    working_after_done.detail.app = Some("claude".to_string());
-    working_after_done.remembered = Some(RememberedStatus {
-        status: AttentionStatus::Done,
-        text: String::new(),
-        since_ms: 1,
-    });
-    let rail = rail_with(vec![item(1, "Tab #1", "t1", working_after_done)]);
-    assert_eq!(rail.sidebar_entries()[0].status, AttentionStatus::Working);
+fn live_state_wins_over_remembered_completion() {
+    for live in [AttentionStatus::NeedsYou, AttentionStatus::Working] {
+        let mut attention = agent_attention(live, "claude");
+        attention.remembered = Some(RememberedStatus {
+            status: AttentionStatus::Done,
+            text: String::new(),
+            since_ms: 1,
+        });
+        let rail = rail_with(vec![item(1, "Tab #1", "t1", attention)]);
+        assert_eq!(rail.entries()[0].status, live);
+    }
 }
 
-/// A remembered blocked record (e.g. a blocked subagent while the root task
-/// keeps working) outranks the live working state.
+/// A remembered blocked record (a blocked subagent while the root task keeps
+/// working) outranks the live working state.
 #[test]
 fn remembered_blocked_subagent_wins_over_working_root() {
-    let mut attention = PaneAttention::default();
-    attention.status = AttentionStatus::Working;
-    attention.source = Some(AttentionSource::ProgramStatus);
-    attention.detail.app = Some("claude".to_string());
+    let mut attention = agent_attention(AttentionStatus::Working, "claude");
     attention.remembered = Some(RememberedStatus {
         status: AttentionStatus::NeedsYou,
         text: String::new(),
         since_ms: 1,
     });
     let rail = rail_with(vec![item(1, "Tab #1", "t1", attention)]);
-    assert_eq!(
-        rail.sidebar_entries()[0].status,
-        AttentionStatus::NeedsYou,
-        "a remembered blocked record outranks live working"
-    );
+    assert_eq!(rail.entries()[0].status, AttentionStatus::NeedsYou);
 }
 
-// ------------------------------------------------- constrained-space layout
-
-fn agent(pane: u32, app: &str, status: AttentionStatus) -> (String, AttentionItem) {
-    item(
-        pane,
-        "Tab #1",
-        &format!("t{pane}"),
-        attention(status, Some(AttentionSource::ProgramStatus), Some(app), ""),
-    )
-}
-
-/// Every registered hit must sit on a rendered row that shows the thing it
-/// activates: pane hits on a row naming the pane's agent (or the context row
-/// directly above it), session hits on a row naming the session (or its
-/// counts row directly below it).
-fn assert_hits_on_matching_rows(rail: &Rail, plain: &[String], apps: &[(PaneId, &str)]) {
-    for (row, _, _, hit) in &rail.hits {
-        let line = &plain[*row];
-        match hit {
-            Hit::Item { pane_id, .. } => {
-                let app = apps
-                    .iter()
-                    .find(|(id, _)| id == pane_id)
-                    .map(|(_, app)| *app)
-                    .expect("hit for a known pane");
-                let below = plain.get(row + 1).map(String::as_str).unwrap_or("");
-                assert!(
-                    line.contains(app) || below.contains(app),
-                    "hit row {row} does not show {app}: {line:?}"
-                );
-            }
-            Hit::Session { name } => {
-                let above = if *row > 0 { plain[row - 1].as_str() } else { "" };
-                assert!(
-                    line.contains(name.as_str()) || above.contains(name.as_str()),
-                    "hit row {row} does not show session {name}: {line:?}"
-                );
-            }
-        }
-    }
-}
-
-/// At 10 rows the sessions panel has a single content row; the current
-/// session (normally two rows) must collapse into it rather than vanish.
+/// Messages describe the displayed status, never a stale live detail.
 #[test]
-fn small_height_keeps_current_session_visible() {
-    let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Working)]);
-    rail.sessions[0].attention.counts.working = 1;
-    rail.sessions.push(GlobalSessionAttention {
-        name: "other".to_string(),
-        is_current: false,
-        attention: SessionAttention::default(),
-    });
-
-    let out = render::render(&mut rail, 10, 30);
-    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
-    assert_eq!(plain.len(), 10);
-    for line in &plain {
-        assert_eq!(graphemes::display_width(line), 30, "{line:?}");
-    }
-    let sessions = plain
-        .iter()
-        .position(|l| l.contains("Sessions"))
-        .expect("sessions header");
-    let current = &plain[sessions + 1];
-    assert!(current.contains("main"), "current session shown: {current}");
-    assert!(current.contains("1 run"), "counts folded into the row: {current}");
-    assert!(plain.iter().any(|l| l.contains("pi")), "agent still listed");
-    assert_hits_on_matching_rows(&rail, &plain, &[(PaneId::Terminal(1), "pi")]);
-
-    // Scrolling the one-row sessions panel reaches the other session too.
-    rail.sessions_scroll = 99;
-    let out = render::render(&mut rail, 10, 30);
-    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
-    assert!(plain[sessions + 1].contains("other"), "{}", plain[sessions + 1]);
-    let session_hit = rail
-        .hits
-        .iter()
-        .find(|(_, _, _, hit)| matches!(hit, Hit::Session { .. }))
-        .expect("other session clickable");
-    assert_eq!(session_hit.0, sessions + 1);
-}
-
-/// When an agents panel has an odd row left over, the entry that does not
-/// fit at full height is shown on one row and stays clickable.
-#[test]
-fn agent_entry_collapses_to_one_row_when_short_of_space() {
-    let mut rail = rail_with(vec![
-        agent(1, "alpha", AttentionStatus::NeedsYou),
-        agent(2, "bravo", AttentionStatus::Failed),
-        agent(3, "charlie", AttentionStatus::Working),
-    ]);
-    // 20 rows leaves five content rows in the agents panel.
-    let out = render::render(&mut rail, 20, 30);
-    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
-    assert_eq!(plain.len(), 20);
-    let charlie = plain
-        .iter()
-        .position(|l| l.contains("charlie"))
-        .expect("third agent shown in compact form");
-    assert!(plain[charlie].contains('▸'), "glyph kept: {}", plain[charlie]);
-    assert!(plain[charlie].contains("#1"), "location folded in: {}", plain[charlie]);
-    assert!(plain[charlie + 1].starts_with('╰'), "compact row fills the last slot");
-    assert_hits_on_matching_rows(
-        &rail,
-        &plain,
-        &[
-            (PaneId::Terminal(1), "alpha"),
-            (PaneId::Terminal(2), "bravo"),
-            (PaneId::Terminal(3), "charlie"),
-        ],
-    );
-    assert!(rail.hits.iter().any(|(row, _, _, hit)| *row == charlie
-        && matches!(
-            hit,
-            Hit::Item {
-                pane_id: PaneId::Terminal(3),
-                ..
-            }
-        )));
-}
-
-/// Below the boxed layout's minimum size the rail shows one row per agent,
-/// with no chrome, and clicks still land on the right agent.
-#[test]
-fn compact_mode_lists_agents_without_chrome() {
-    let mut rail = rail_with(vec![
-        agent(1, "alpha", AttentionStatus::NeedsYou),
-        agent(2, "bravo", AttentionStatus::Working),
-        agent(3, "charlie", AttentionStatus::Done),
-    ]);
-    let out = render::render(&mut rail, 2, 10);
-    let lines = rendered_lines(&out);
-    assert_eq!(lines.len(), 2, "exactly `rows` lines");
-    for line in &lines {
-        assert_eq!(display_width(line), 10, "{line:?}");
-    }
-    let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
-    assert!(plain[0].starts_with("◉ alpha"), "{}", plain[0]);
-    assert!(!plain.iter().any(|l| l.contains('│') || l.contains('╭')));
-    assert_eq!(rail.hits.len(), 2, "only rendered rows are clickable");
-    assert_hits_on_matching_rows(
-        &rail,
-        &plain,
-        &[
-            (PaneId::Terminal(1), "alpha"),
-            (PaneId::Terminal(2), "bravo"),
-            (PaneId::Terminal(3), "charlie"),
-        ],
-    );
-    assert!(rail.handle_mouse(Mouse::LeftClick(1, 3)));
-
-    // Wheel scrolling reaches the agent that did not fit (working sorts
-    // below done, so it is last).
-    assert!(!plain.iter().any(|l| l.contains("bravo")));
-    rail.handle_mouse(Mouse::ScrollDown(5));
-    let out = render::render(&mut rail, 2, 10);
-    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
-    assert!(plain[1].contains("bravo"), "{}", plain[1]);
-    assert_hits_on_matching_rows(
-        &rail,
-        &plain,
-        &[
-            (PaneId::Terminal(1), "alpha"),
-            (PaneId::Terminal(2), "bravo"),
-            (PaneId::Terminal(3), "charlie"),
-        ],
-    );
-
-    // A narrow but tall pane also uses the compact layout.
-    let out = render::render(&mut rail, 39, 11);
-    let lines = rendered_lines(&out);
-    assert_eq!(lines.len(), 39);
-    assert!(lines.iter().all(|l| display_width(l) == 11));
-
-    // Only a pane with no room at all renders nothing.
-    assert!(render::render(&mut rail, 0, 30).is_empty());
-    assert!(render::render(&mut rail, 5, 2).is_empty());
-    assert!(rail.hits.is_empty());
-}
-
-// ------------------------------------------------------- status consistency
-
-fn agent_row(rail: &mut Rail, app: &str) -> String {
-    let out = render::render(rail, 39, 40);
-    rendered_lines(&out)
-        .into_iter()
-        .map(strip_ansi)
-        .find(|l| l.contains(app))
-        .expect("agent label row")
-}
-
-/// A remembered failure displayed over live progress must not show the
-/// live percentage or live text next to its ✗ glyph.
-#[test]
-fn hint_follows_displayed_status_not_live_progress() {
-    let mut live = attention(
-        AttentionStatus::Working,
-        Some(AttentionSource::ProgramStatus),
-        Some("claude"),
-        "refactoring",
-    );
-    live.detail.progress = Some(42);
-    live.remembered = Some(RememberedStatus {
-        status: AttentionStatus::Failed,
-        text: String::new(),
-        since_ms: 1,
-    });
-    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", live)]);
-    assert_eq!(rail.sidebar_entries()[0].status, AttentionStatus::Failed);
-
-    let out = render::render(&mut rail, 39, 40);
-    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
-    let label = plain.iter().position(|l| l.contains("claude")).unwrap();
-    assert!(plain[label - 1].contains('✗'), "{}", plain[label - 1]);
-    assert!(plain[label].contains("claude · failed"), "{}", plain[label]);
-    assert!(!out.contains("42%"), "no working progress beside ✗");
-    assert!(!out.contains("refactoring"), "live working text not shown");
-}
-
-/// The remembered record's own text describes a remembered blocked state;
-/// live detail is still used when the live status is the one displayed.
-#[test]
-fn remembered_text_describes_remembered_status() {
-    let mut live = attention(
-        AttentionStatus::Working,
-        Some(AttentionSource::ProgramStatus),
-        Some("claude"),
-        "refactoring",
-    );
-    live.detail.progress = Some(42);
-    live.remembered = Some(RememberedStatus {
+fn message_follows_displayed_status() {
+    let mut attention = agent_attention(AttentionStatus::Working, "claude");
+    attention.detail.progress = Some(40);
+    attention.remembered = Some(RememberedStatus {
         status: AttentionStatus::NeedsYou,
-        text: "approve deploy".to_string(),
+        text: "approve rm?".into(),
         since_ms: 1,
     });
-    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", live)]);
-    let row = agent_row(&mut rail, "claude");
-    assert!(row.contains("claude · approve deploy"), "{row}");
+    let rail = rail_with(vec![item(1, "Tab #1", "t1", attention)]);
+    assert_eq!(render::entry_message(&rail.entries()[0]), "approve rm?");
 
-    let mut working = attention(
-        AttentionStatus::Working,
-        Some(AttentionSource::ProgramStatus),
-        Some("pi"),
-        "",
-    );
-    working.detail.progress = Some(42);
-    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", working)]);
-    assert!(agent_row(&mut rail, "pi").contains("pi · 42%"));
-
-    // Live text equal to the displayed label falls back to the hint.
-    let mut blocked = attention(
-        AttentionStatus::NeedsYou,
-        Some(AttentionSource::ProgramStatus),
-        Some("pi"),
-        "needs you",
-    );
-    blocked.detail.kind = Some(BlockedKind::Permission);
-    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", blocked)]);
-    assert!(agent_row(&mut rail, "pi").contains("pi · permission?"));
+    let mut working = agent_attention(AttentionStatus::Working, "claude");
+    working.detail.progress = Some(40);
+    let rail = rail_with(vec![item(1, "Tab #1", "t1", working)]);
+    assert_eq!(render::entry_message(&rail.entries()[0]), "40%");
 }
 
-// ------------------------------------------------------------ sanitizing
-
-/// Session, tab, pane and app names come from other programs; control
-/// characters in them must never reach the terminal, and wide graphemes
-/// must keep every line exactly `cols` wide.
+/// Externally supplied labels cannot inject control sequences or break the
+/// fixed width.
 #[test]
 fn external_labels_are_sanitized_and_width_exact() {
     let mut rail = rail_with(vec![
@@ -951,94 +852,52 @@ fn external_labels_are_sanitized_and_width_exact() {
                 "line1\nline2\u{9b}31m",
             ),
         ),
-        item(
-            2,
-            "日本語タブ",
-            "🦀 crab",
-            attention(AttentionStatus::Failed, None, None, ""),
-        ),
+        item(2, "日本語タブ", "🦀 crab", attention(AttentionStatus::Failed, None, None, "")),
     ]);
-    rail.sessions.push(GlobalSessionAttention {
-        name: "se\nss\u{1b}[31m 漢字".to_string(),
-        is_current: false,
-        attention: SessionAttention::default(),
-    });
-
-    for (rows, cols) in [(39, 30), (39, 17), (10, 25), (4, 9)] {
-        let out = render::render(&mut rail, rows, cols);
-        let lines = rendered_lines(&out);
-        assert_eq!(lines.len(), rows, "{rows}x{cols}: no injected line breaks");
-        for line in &lines {
-            assert_eq!(display_width(line), cols, "{rows}x{cols}: {line:?}");
-        }
+    rail.handle_event(
+        Event::SessionUpdate(
+            vec![session_info("main", true), session_info("se\nss\u{1b}[31m 漢字", false)],
+            vec![("ex\u{1b}[1mit".into(), Duration::from_secs(1))],
+        ),
+        NOW,
+    );
+    for (rows, cols) in [(39, 30), (39, 17), (6, 25), (4, 9)] {
+        let out = rail.frame(rows, cols, NOW);
+        let lines: Vec<String> = out.split('\n').map(str::to_string).collect();
+        assert_exact(&lines, rows, cols);
         assert!(!out.contains('\t') && !out.contains('\r') && !out.contains('\u{7}'));
-        assert!(!out.contains('\u{9b}'), "C1 control stripped");
-        for raw in ["\u{1b}[2J", "\u{1b}]0;", "\u{1b}[31m "] {
+        assert!(!out.contains('\u{9b}'));
+        for raw in ["\u{1b}[2J", "\u{1b}]0;", "\u{1b}[31m ", "\u{1b}[1mit"] {
             assert!(!out.contains(raw), "{rows}x{cols}: escape {raw:?} leaked");
         }
     }
-
-    let out = render::render(&mut rail, 39, 40);
-    let plain = strip_ansi(&out);
-    assert!(plain.contains("ev]0;xil agent"), "line break becomes a space");
+    let plain = strip_ansi(&rail.frame(39, 48, NOW));
     assert!(plain.contains("line1 line231m"), "{plain}");
     assert!(plain.contains("se ss[31m 漢字"));
-    assert!(plain.contains("🦀 crab"));
-
-    // Clicking the session still switches to its real name.
     assert!(rail.hits.iter().any(|(_, _, _, hit)| matches!(
         hit,
         Hit::Session { name } if name == "se\nss\u{1b}[31m 漢字"
     )));
 }
 
-// ------------------------------------------------------------ pane tags
-
-/// A terminal and a plugin pane can share a numeric id; their duplicate
-/// tags must still tell them apart.
+/// Agents sharing an identity in one tab get pane tags that also tell
+/// terminal and plugin panes apart.
 #[test]
-fn duplicate_tags_distinguish_terminal_and_plugin_panes() {
+fn duplicate_identities_get_pane_tags() {
     let (session, terminal) = agent(3, "pi", AttentionStatus::Working);
     let mut plugin = terminal.clone();
     plugin.pane_id = PaneId::Plugin(3);
     let mut rail = rail_with(vec![(session.clone(), terminal), (session, plugin)]);
-
-    let out = render::render(&mut rail, 39, 40);
-    let plain = strip_ansi(&out);
-    assert!(plain.contains("pi · p3"), "{plain}");
-    assert!(plain.contains("pi · plugin 3"), "{plain}");
-    assert_ne!(
-        render::pane_tag(PaneId::Terminal(3)),
-        render::pane_tag(PaneId::Plugin(3))
-    );
+    let text = plain(&frame(&mut rail, 24, 40)).join("\n");
+    assert!(text.contains("#1 p3"), "{text}");
+    assert!(text.contains("#1 plugin 3"), "{text}");
 }
 
-// ------------------------------------------------- navigation and commands
-
-fn agent_attention(status: AttentionStatus, app: &str) -> PaneAttention {
-    attention(status, Some(AttentionSource::ProgramStatus), Some(app), "")
-}
-
-fn in_session(session: &str, (_, mut it): (String, AttentionItem)) -> (String, AttentionItem) {
-    it.tab_id = 1;
-    (session.to_string(), it)
-}
-
-fn entry_ids(rail: &Rail) -> Vec<(String, PaneId)> {
-    rail.sidebar_entries()
-        .into_iter()
-        .map(|e| (e.session, e.pane_id))
-        .collect()
-}
+// ---------------------------------------------- navigation and commands
 
 /// Two tabs; the rail instance (plugin pane 42) lives in tab `own_tab`.
 fn rail_in_tab(own_tab: usize, active_tab: usize) -> Rail {
-    let mut rail = rail_with(vec![item(
-        1,
-        "Tab #1",
-        "t1",
-        agent_attention(AttentionStatus::Done, "pi"),
-    )]);
+    let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Done)]);
     rail.own_plugin_id = Some(42);
     rail.set_tabs(
         (0..2)
@@ -1068,15 +927,12 @@ fn rail_in_tab(own_tab: usize, active_tab: usize) -> Rail {
 /// pane; a foreign-session entry goes through the session-aware focus.
 #[test]
 fn activation_focuses_plugin_and_foreign_panes() {
-    let mut plugin_item = item(9, "Tab #1", "plug", agent_attention(AttentionStatus::Done, "pi"));
+    let mut plugin_item = agent(9, "pi", AttentionStatus::Done);
     plugin_item.1.pane_id = PaneId::Plugin(9);
     let mut rail = rail_with(vec![plugin_item]);
-    let out = render::render(&mut rail, 39, 30);
-    let row = rendered_lines(&out)
-        .iter()
-        .position(|l| strip_ansi(l).contains("pi"))
-        .unwrap();
-    assert!(rail.handle_mouse(Mouse::LeftClick(row as isize, 5)));
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let row = lines.iter().position(|l| l.contains("π pi")).unwrap();
+    rail.handle_event(Event::Mouse(Mouse::LeftClick(row as isize, 5)), NOW);
     assert_eq!(
         rail.pending,
         vec![
@@ -1088,11 +944,8 @@ fn activation_focuses_plugin_and_foreign_panes() {
         ]
     );
 
-    let mut rail = rail_with(vec![in_session(
-        "other",
-        item(3, "Tab #1", "t", agent_attention(AttentionStatus::Done, "pi")),
-    )]);
-    assert!(rail.run_command(RailCommand::JumpUrgent));
+    let mut rail = rail_with(vec![in_session("other", agent(3, "pi", AttentionStatus::Done))]);
+    rail.run_command(RailCommand::JumpUrgent);
     assert_eq!(
         rail.pending.last(),
         Some(&HostAction::FocusSessionPane {
@@ -1111,58 +964,34 @@ fn only_the_active_tab_instance_handles_pipes() {
 
     let mut unknown = rail_in_tab(1, 1);
     unknown.own_plugin_id = None;
-    assert!(
-        !unknown.owns_shared_commands(),
-        "unlocated instance stays quiet"
-    );
+    assert!(!unknown.owns_shared_commands());
 
     let mut inactive = rail_in_tab(0, 1);
-    assert!(!inactive.handle_pipe("jump-urgent"));
+    inactive.handle_pipe("jump-urgent", NOW);
     assert!(inactive.pending.is_empty());
 
     let mut active = rail_in_tab(1, 1);
-    assert!(!active.handle_pipe("unrelated"));
-    assert!(active.handle_pipe("jump-urgent"));
+    frame(&mut active, 24, 30);
+    assert!(!active.handle_pipe("unrelated", NOW));
+    assert!(active.handle_pipe("jump-urgent", NOW), "cursor moved");
     assert_eq!(active.pending.last(), Some(&HostAction::FocusTerminal(1)));
 }
 
-/// Jump-urgent prefers needs-you, then failed, then done, across sessions,
-/// and moves the cursor to the entry it opened.
+/// Jump-urgent prefers needs-you, then failed, then done, across sessions.
 #[test]
 fn jump_urgent_picks_highest_attention() {
     let mut rail = rail_with(vec![
-        item(1, "Tab #1", "t1", agent_attention(AttentionStatus::Done, "a")),
-        in_session(
-            "other",
-            item(2, "Tab #1", "t2", agent_attention(AttentionStatus::Failed, "b")),
-        ),
-        item(3, "Tab #1", "t3", agent_attention(AttentionStatus::Working, "c")),
+        agent(1, "a", AttentionStatus::Done),
+        in_session("other", agent(2, "b", AttentionStatus::Failed)),
+        agent(3, "c", AttentionStatus::Working),
     ]);
-    let entries = rail.sidebar_entries();
-    assert_eq!(
-        entries[most_urgent(&entries).unwrap()].pane_id,
-        PaneId::Terminal(2)
-    );
+    let index = most_urgent(rail.entries()).unwrap();
+    assert_eq!(rail.entries()[index].pane_id, PaneId::Terminal(2));
     rail.run_command(RailCommand::JumpUrgent);
-    assert_eq!(
-        rail.selected,
-        Some(("other".to_string(), PaneId::Terminal(2)))
-    );
-    assert_eq!(
-        rail.pending[0],
-        HostAction::MarkSeen {
-            session: "other".to_string(),
-            pane_id: PaneId::Terminal(2)
-        }
-    );
+    assert_eq!(rail.selected, Some(("other".to_string(), PaneId::Terminal(2))));
 
-    let quiet = rail_with(vec![item(
-        1,
-        "Tab #1",
-        "t1",
-        agent_attention(AttentionStatus::Working, "a"),
-    )]);
-    assert_eq!(most_urgent(&quiet.sidebar_entries()), None);
+    let quiet = rail_with(vec![agent(1, "a", AttentionStatus::Working)]);
+    assert_eq!(most_urgent(quiet.entries()), None);
 }
 
 /// The cursor moves within bounds, follows its entry through re-sorting,
@@ -1173,123 +1002,72 @@ fn cursor_follows_entry_identity() {
         global(
             statuses
                 .iter()
-                .map(|(pane, status)| item(*pane, "Tab #1", "t", agent_attention(status.clone(), "pi")))
+                .map(|(pane, status)| item(*pane, "Tab #1", "t", agent_attention(*status, "pi")))
                 .collect(),
         )
     };
+    let key = |pane| Some(("main".to_string(), PaneId::Terminal(pane)));
     let mut rail = Rail::default();
     rail.set_global_attention(snapshot(&[
         (1, AttentionStatus::Working),
         (2, AttentionStatus::Working),
         (3, AttentionStatus::Working),
     ]));
-
-    assert!(
-        !rail.run_command(RailCommand::Open),
-        "open with no cursor is a no-op"
-    );
+    rail.run_command(RailCommand::Open);
+    assert!(rail.pending.is_empty(), "open with no cursor is a no-op");
     rail.run_command(RailCommand::Prev);
-    assert_eq!(
-        rail.selected,
-        Some(("main".to_string(), PaneId::Terminal(3)))
-    );
+    assert_eq!(rail.selected, key(3));
     rail.run_command(RailCommand::Next);
     assert_eq!(rail.selected_index, 2, "next clamps at the end");
-    rail.run_command(RailCommand::Prev);
-    rail.run_command(RailCommand::Prev);
-    rail.run_command(RailCommand::Prev);
-    assert_eq!(
-        rail.selected,
-        Some(("main".to_string(), PaneId::Terminal(1)))
-    );
+    for _ in 0..3 {
+        rail.run_command(RailCommand::Prev);
+    }
+    assert_eq!(rail.selected, key(1));
     rail.run_command(RailCommand::Next);
-    assert_eq!(
-        rail.selected,
-        Some(("main".to_string(), PaneId::Terminal(2)))
-    );
+    assert_eq!(rail.selected, key(2));
 
-    // Pane 2 becomes urgent and sorts first: the cursor stays on it.
     rail.set_global_attention(snapshot(&[
         (1, AttentionStatus::Working),
         (2, AttentionStatus::NeedsYou),
         (3, AttentionStatus::Working),
     ]));
-    let (_, cursor) = rail.entries_for_render();
-    assert_eq!(cursor, Some(0));
-    assert_eq!(
-        rail.selected,
-        Some(("main".to_string(), PaneId::Terminal(2)))
-    );
+    assert_eq!(rail.resolve_cursor(), Some(0));
     rail.run_command(RailCommand::Open);
     assert_eq!(rail.pending.last(), Some(&HostAction::FocusTerminal(2)));
 
-    // Pane 2 closes: the cursor takes the entry now at its index.
     rail.set_global_attention(snapshot(&[
         (1, AttentionStatus::Working),
         (3, AttentionStatus::Working),
     ]));
-    let (_, cursor) = rail.entries_for_render();
-    assert_eq!(cursor, Some(0));
-    assert_eq!(
-        rail.selected,
-        Some(("main".to_string(), PaneId::Terminal(1)))
-    );
+    assert_eq!(rail.resolve_cursor(), Some(0));
+    assert_eq!(rail.selected, key(1));
 
     rail.set_global_attention(snapshot(&[]));
-    let (_, cursor) = rail.entries_for_render();
-    assert_eq!(cursor, None);
+    assert_eq!(rail.resolve_cursor(), None);
     assert_eq!(rail.selected, None);
 }
 
 #[test]
 fn keys_and_pipe_names_map_to_commands() {
     let key = |bare| KeyWithModifier::new(bare);
-    assert_eq!(
-        RailCommand::from_key(&key(BareKey::Char('j'))),
-        Some(RailCommand::Next)
-    );
-    assert_eq!(
-        RailCommand::from_key(&key(BareKey::Down)),
-        Some(RailCommand::Next)
-    );
-    assert_eq!(
-        RailCommand::from_key(&key(BareKey::Char('k'))),
-        Some(RailCommand::Prev)
-    );
-    assert_eq!(
-        RailCommand::from_key(&key(BareKey::Up)),
-        Some(RailCommand::Prev)
-    );
-    assert_eq!(
-        RailCommand::from_key(&key(BareKey::Enter)),
-        Some(RailCommand::Open)
-    );
+    assert_eq!(RailCommand::from_key(&key(BareKey::Char('j'))), Some(RailCommand::Next));
+    assert_eq!(RailCommand::from_key(&key(BareKey::Down)), Some(RailCommand::Next));
+    assert_eq!(RailCommand::from_key(&key(BareKey::Char('k'))), Some(RailCommand::Prev));
+    assert_eq!(RailCommand::from_key(&key(BareKey::Up)), Some(RailCommand::Prev));
+    assert_eq!(RailCommand::from_key(&key(BareKey::Enter)), Some(RailCommand::Open));
     assert_eq!(RailCommand::from_key(&key(BareKey::Char('x'))), None);
     assert_eq!(
         RailCommand::from_key(&key(BareKey::Char('j')).with_ctrl_modifier()),
         None
     );
-    assert_eq!(
-        RailCommand::from_pipe_name("jump-urgent"),
-        Some(RailCommand::JumpUrgent)
-    );
-    assert_eq!(
-        RailCommand::from_pipe_name("rail-next"),
-        Some(RailCommand::Next)
-    );
-    assert_eq!(
-        RailCommand::from_pipe_name("rail-prev"),
-        Some(RailCommand::Prev)
-    );
-    assert_eq!(
-        RailCommand::from_pipe_name("rail-open"),
-        Some(RailCommand::Open)
-    );
+    assert_eq!(RailCommand::from_pipe_name("jump-urgent"), Some(RailCommand::JumpUrgent));
+    assert_eq!(RailCommand::from_pipe_name("rail-next"), Some(RailCommand::Next));
+    assert_eq!(RailCommand::from_pipe_name("rail-prev"), Some(RailCommand::Prev));
+    assert_eq!(RailCommand::from_pipe_name("rail-open"), Some(RailCommand::Open));
     assert_eq!(RailCommand::from_pipe_name("rail"), None);
 }
 
-/// Equal-status rows sort deterministically by session, tab and pane, no
-/// matter the order the snapshot lists them in.
+/// Equal-status rows sort deterministically by session, tab and pane.
 #[test]
 fn equal_rows_sort_deterministically() {
     let rows = |order: &[u32]| {
@@ -1297,15 +1075,17 @@ fn equal_rows_sort_deterministically() {
             .iter()
             .map(|pane| {
                 let session = if *pane % 2 == 0 { "b" } else { "a" };
-                let mut it = in_session(
-                    session,
-                    item(*pane, "Tab #1", "t", agent_attention(AttentionStatus::Working, "pi")),
-                );
+                let mut it = in_session(session, agent(*pane, "pi", AttentionStatus::Working));
+                it.1.pane_title = "t".into();
                 it.1.tab_id = (*pane as usize) % 3;
                 it
             })
             .collect();
-        entry_ids(&rail_with(items))
+        rail_with(items)
+            .entries()
+            .iter()
+            .map(|e| (e.session.clone(), e.pane_id))
+            .collect::<Vec<_>>()
     };
     let forward = rows(&[1, 2, 3, 4, 5, 6]);
     assert_eq!(forward, rows(&[6, 5, 4, 3, 2, 1]));
@@ -1315,122 +1095,78 @@ fn equal_rows_sort_deterministically() {
             .into_iter()
             .map(|(s, p)| (s.to_string(), PaneId::Terminal(p)))
             .collect();
-    assert_eq!(forward, expected, "session, then tab id, then pane id");
+    assert_eq!(forward, expected);
 }
 
-/// While the pointer moves over the agents panel, a status change does not
-/// reorder rendered rows, so a click lands on the entry that was drawn
-/// there. The freeze lifts once the pointer is still for the timer period.
+/// While the pointer moves over the agents section, a status change does
+/// not reorder rows, so a click lands on the entry drawn there. The order
+/// is released once the pointer has been still for the freeze period, or
+/// leaves the section.
 #[test]
-fn hovering_agents_panel_freezes_row_order() {
+fn hovering_agents_section_freezes_row_order() {
     let snapshot = |second: AttentionStatus| {
         global(vec![
-            item(1, "Tab #1", "t1", agent_attention(AttentionStatus::Working, "alpha")),
-            item(2, "Tab #1", "t2", agent_attention(second, "beta")),
+            agent(1, "alpha", AttentionStatus::Working),
+            agent(2, "beta", second),
         ])
     };
     let mut rail = Rail::default();
-    rail.set_global_attention(snapshot(AttentionStatus::Working));
-    let out = render::render(&mut rail, 39, 30);
-    let alpha_row = rendered_lines(&out)
-        .iter()
-        .position(|l| strip_ansi(l).contains("alpha"))
-        .unwrap();
-
-    rail.handle_mouse(Mouse::Hover(alpha_row as isize, 5));
-    assert!(rail.hover_frozen);
-    assert_eq!(rail.pending, vec![HostAction::ArmTimer(1500)]);
+    rail.handle_event(Event::GlobalAttentionUpdate(snapshot(AttentionStatus::Working)), NOW);
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let alpha_row = lines.iter().position(|l| l.contains("alpha")).unwrap() as isize;
     rail.pending.clear();
 
-    // beta now needs you and would sort first, but alpha keeps its row.
-    rail.set_global_attention(snapshot(AttentionStatus::NeedsYou));
-    render::render(&mut rail, 39, 30);
-    rail.handle_mouse(Mouse::LeftClick(alpha_row as isize, 5));
+    rail.handle_event(Event::Mouse(Mouse::Hover(alpha_row, 5)), NOW);
+    assert!(rail.hover_frozen);
+    assert!(!armed(&rail).is_empty() || rail.animation.spinner, "a wake-up is pending");
+
+    rail.handle_event(Event::GlobalAttentionUpdate(snapshot(AttentionStatus::NeedsYou)), NOW + 100);
+    frame(&mut rail, 24, 30);
+    rail.handle_event(Event::Mouse(Mouse::LeftClick(alpha_row, 5)), NOW + 200);
     assert_eq!(rail.pending.last(), Some(&HostAction::FocusTerminal(1)));
 
-    // More motion re-arms once; stillness then lifts the freeze.
-    rail.pending.clear();
-    rail.handle_mouse(Mouse::Hover(alpha_row as isize, 6));
-    assert!(!rail.on_timer(), "moved since arming: stay frozen");
-    assert_eq!(rail.pending, vec![HostAction::ArmTimer(1500)]);
-    assert!(rail.on_timer(), "pointer still: unfreeze and redraw");
+    // Motion extends the freeze; an early timer keeps it.
+    rail.handle_event(Event::Mouse(Mouse::Hover(alpha_row, 6)), NOW + 1000);
+    rail.handle_event(Event::Timer(1.5), NOW + 1500);
+    assert!(rail.hover_frozen);
+    assert!(rail.handle_event(Event::Timer(1.0), NOW + 2500), "unfrozen: reorder");
     assert!(!rail.hover_frozen);
-    assert_eq!(
-        entry_ids(&rail)[0].1,
-        PaneId::Terminal(2),
-        "urgency order back"
-    );
+    assert_eq!(rail.entries()[0].pane_id, PaneId::Terminal(2));
 
-    // Leaving the panel lifts it immediately.
-    rail.handle_mouse(Mouse::Hover(alpha_row as isize, 5));
-    assert!(rail.handle_mouse(Mouse::Hover(0, 5)));
+    // Leaving the section releases it immediately.
+    frame(&mut rail, 24, 30);
+    rail.handle_event(Event::Mouse(Mouse::Hover(alpha_row, 5)), NOW + 3000);
+    rail.handle_event(Event::Mouse(Mouse::Hover(0, 5)), NOW + 3100);
     assert!(!rail.hover_frozen);
 }
 
 #[test]
 fn reveal_scroll_keeps_entry_visible() {
     let rows = [2, 2, 2, 2, 2];
-    assert_eq!(reveal_scroll(0, 1, &rows, 4), 0, "already visible");
-    assert_eq!(reveal_scroll(0, 4, &rows, 4), 3, "scrolls down to show it");
-    assert_eq!(reveal_scroll(3, 1, &rows, 4), 1, "scrolls up to show it");
-    assert_eq!(
-        reveal_scroll(2, 9, &rows, 4),
-        2,
-        "out-of-range index ignored"
-    );
+    assert_eq!(reveal_scroll(0, 1, &rows, 4), 0);
+    assert_eq!(reveal_scroll(0, 4, &rows, 4), 3);
+    assert_eq!(reveal_scroll(3, 1, &rows, 4), 1);
+    assert_eq!(reveal_scroll(2, 9, &rows, 4), 2);
 }
 
-/// The cursor row renders in reverse video and is scrolled into view.
+/// Granting permissions takes the rail out of focus cycling unless the
+/// configuration keeps it selectable; denying explains how to recover.
 #[test]
-fn cursor_is_rendered_and_revealed() {
-    let items = (1..=12)
-        .map(|pane| {
-            item(
-                pane,
-                "Tab #1",
-                "t",
-                agent_attention(AttentionStatus::Working, &format!("agent{pane:02}")),
-            )
-        })
-        .collect();
-    let mut rail = rail_with(items);
-    render::render(&mut rail, 39, 30);
-    rail.run_command(RailCommand::Prev); // last entry
-    let out = render::render(&mut rail, 39, 30);
-    let lines = rendered_lines(&out);
-    let row = lines
-        .iter()
-        .position(|l| strip_ansi(l).contains("agent12"))
-        .expect("last entry scrolled into view");
-    assert!(lines[row].contains("\u{1b}[7m"), "cursor label row marked");
-    assert!(
-        lines[row - 1].contains("\u{1b}[7m"),
-        "cursor context row marked"
-    );
-    assert!(rail.agents_scroll > 0);
-    assert_eq!(
-        lines.iter().filter(|l| l.contains("\u{1b}[7m")).count(),
-        2,
-        "only the cursor entry is marked"
-    );
-    for line in &lines {
-        assert_eq!(display_width(line), 30);
-    }
-}
+fn permissions_drive_selectability_and_denied_message() {
+    let mut rail = Rail::default();
+    rail.handle_event(Event::PermissionRequestResult(PermissionStatus::Granted), NOW);
+    assert_eq!(rail.pending, vec![HostAction::SetSelectable(false)]);
 
-/// Denied permissions render an explanation in place of an empty rail.
-#[test]
-fn permission_denied_renders_explanation() {
-    let mut rail = rail_with(vec![]);
-    rail.permission_denied = true;
-    let out = render::render(&mut rail, 20, 30);
-    let lines = rendered_lines(&out);
-    assert_eq!(lines.len(), 20);
-    for line in &lines {
-        assert_eq!(display_width(line), 30, "{line:?}");
-    }
-    let plain = strip_ansi(&out);
-    assert!(plain.contains("permissions denied"));
-    assert!(plain.contains("reload"));
-    assert!(rail.hits.is_empty());
+    let mut selectable = Rail::default();
+    selectable.selectable = true;
+    selectable.handle_event(Event::PermissionRequestResult(PermissionStatus::Granted), NOW);
+    assert!(selectable.pending.is_empty());
+
+    let mut denied = rail_with(vec![]);
+    assert!(denied.handle_event(Event::PermissionRequestResult(PermissionStatus::Denied), NOW));
+    let lines = frame(&mut denied, 20, 30);
+    assert_exact(&lines, 20, 30);
+    let text = plain(&lines).join(" ");
+    assert!(text.contains("permissions denied") && text.contains("reload"));
+    assert!(denied.hits.is_empty());
 }

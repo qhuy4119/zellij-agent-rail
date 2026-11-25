@@ -1,14 +1,20 @@
 //! State for the attention rail.
 //!
 //! Everything here is push-fed by Zellij events:
-//! - `GlobalAttentionUpdate` gives attention items and counts across running
-//!   sessions (the same data the built-in inbox shows), including remembered
-//!   statuses.
+//! - `GlobalAttentionUpdate` gives attention items and counts for every
+//!   session that answered Zellij's cross-session attention query, including
+//!   remembered statuses.
+//! - `SessionUpdate` lists every running session (whether or not it answered
+//!   that query) and the exited sessions that can be resurrected.
 //! - `TabUpdate` and `PaneUpdate` provide the current session's full pane
 //!   inventory, including agents that are currently idle.
 //! - `PaneAttentionChanged` refreshes a single pane's attention in place.
+//! - `ModeUpdate` carries the theme the palette is derived from.
 //!
 //! No polling, no subprocesses, no blocking host calls on any event path.
+//! The agents list is rebuilt only when an event changes its inputs, and an
+//! event reports a redraw only when what would be drawn actually changed
+//! (there is one rail per tab, so redundant redraws multiply).
 //!
 //! Agent identity outlives a single snapshot: a pane that reported its own
 //! status (OSC 7501) is remembered in `agent_cache` keyed by
@@ -16,29 +22,38 @@
 //! to Idle, completion kept in `attention.remembered` — still shows as that
 //! agent with its done state instead of vanishing from the list.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
 
 use zellij_tile::prelude::*;
 
 use crate::host::HostAction;
+use crate::palette::Palette;
+use crate::status::{status_rank, SPINNER};
 
 /// How long the agents list keeps its displayed order after the last mouse
 /// movement over it, so a row cannot move under a pointer that is about to
 /// click it.
-const HOVER_FREEZE_MS: u32 = 1500;
+const HOVER_FREEZE_MS: u64 = 1500;
+
+/// The working glyph advances once per this many milliseconds.
+pub const SPINNER_STEP_MS: u64 = 1000;
 
 /// A clickable region produced during render, consumed on the next mouse
-/// event. `row` is the pane-content row the hit occupies.
-#[derive(Clone, Debug)]
+/// event.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
-    /// Another running session (its rows in the sessions section).
+    /// A running or resurrectable session; switching to it attaches to (or
+    /// resurrects) it.
     Session { name: String },
     /// An attention item (agent or urgent pane) in any session.
     Item { session: String, pane_id: PaneId },
 }
 
-/// One rendered entry in the agents section: an agent, or a pane whose
-/// attention is worth acting on.
+/// One entry in the agents section: an agent, or a pane whose attention is
+/// worth acting on.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub session: String,
@@ -55,6 +70,20 @@ pub struct Entry {
     pub status: AttentionStatus,
     /// Full attention, for hints (blocked kind, progress, exit code).
     pub attention: PaneAttention,
+    /// When the displayed status began (Unix ms), or 0 when unknown.
+    pub since_ms: u64,
+    /// The pane has focus in the tab the user is looking at.
+    pub focused: bool,
+}
+
+/// One running session as shown in the sessions section.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SessionRow {
+    pub name: String,
+    pub current: bool,
+    /// Aggregate status and counts; `None` when the session did not answer
+    /// the attention query, so its state is unknown.
+    pub attention: Option<(AttentionStatus, AttentionCounts)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +91,16 @@ pub enum ScrollTarget {
     Sessions,
     #[default]
     Agents,
+}
+
+/// What the last frame showed that changes with time alone, so timers are
+/// scheduled only while such content is on screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Animation {
+    /// A working glyph is visible and should spin.
+    pub spinner: bool,
+    /// Earliest time (Unix ms) at which a visible elapsed-time label changes.
+    pub next_label_change: Option<u64>,
 }
 
 /// Commands accepted from pipes (e.g. a `MessagePlugin` keybind) and, for
@@ -102,39 +141,62 @@ impl RailCommand {
 /// Identity of an agents-list entry; stable across re-sorting.
 pub type EntryKey = (String, PaneId);
 
-fn entry_key(entry: &Entry) -> EntryKey {
+pub fn entry_key(entry: &Entry) -> EntryKey {
     (entry.session.clone(), entry.pane_id)
 }
 
 #[derive(Default)]
 pub struct Rail {
-    /// Current session name, from the global attention snapshot.
+    /// Wall-clock time of the event being handled (Unix ms).
+    pub now_ms: u64,
+    /// From the `selectable` configuration key: keep the pane focusable
+    /// after permissions are granted so j/k/Enter reach it.
+    pub selectable: bool,
+
+    /// The session this rail runs in.
     pub current_session: String,
-    /// Every attention item of every running session, with its session name.
+    /// Every attention item of every answering session, with its session.
     pub items: Vec<(String, AttentionItem)>,
-    /// Every running session with its aggregate attention (including ours).
+    /// Sessions that answered the attention query, with their aggregates.
     pub sessions: Vec<GlobalSessionAttention>,
-    /// Current-session tabs and panes. PaneUpdate includes idle panes omitted
-    /// from the global attention snapshot.
+    /// Every running session, from SessionUpdate.
+    pub live_sessions: Vec<String>,
+    /// Exited sessions that can be resurrected, most recent first.
+    pub resurrectable: Vec<String>,
+    /// Current-session tabs (position → (tab id, name)) and panes.
+    /// PaneUpdate includes idle panes omitted from the attention snapshot.
     pub tabs: BTreeMap<usize, (usize, String)>,
     pub panes: PaneManifest,
-    /// Aggregate attention counts across all sessions.
-    pub counts: AttentionCounts,
     /// Panes that have ever reported their own status, keyed by
     /// (session, pane id): the app name they reported. Reconciled against
     /// attention items and the current session's pane inventory.
     pub agent_cache: BTreeMap<(String, PaneId), String>,
 
-    /// Clickable rows, rebuilt on every render: (row, x_start, x_end, hit).
+    /// The agents list, rebuilt whenever its inputs change.
+    entries: Vec<Entry>,
+    /// Displayed status of each entry and when it began.
+    status_since: BTreeMap<EntryKey, (AttentionStatus, u64)>,
+
+    /// Theme from ModeUpdate and per-status colours from the attention
+    /// snapshot; the palette is derived from both.
+    theme: Option<Styling>,
+    badge_colors: Vec<(AttentionStatus, [u8; 3])>,
+    pub palette: Palette,
+
+    /// Clickable rows from the last render: (row, x_start, x_end, hit).
     /// `row` is pane-content-relative, matching mouse events.
     pub hits: Vec<(usize, usize, usize, Hit)>,
-    /// Independent list offsets, measured in whole entries.
+    /// Scroll offsets: rows for sessions, whole entries for agents.
     pub sessions_scroll: usize,
     pub agents_scroll: usize,
+    /// Largest useful offsets, from the last render.
+    pub sessions_max_scroll: usize,
+    pub agents_max_scroll: usize,
+    /// Pane rows occupied by each section in the last render.
+    pub sessions_area: (usize, usize),
+    pub agents_area: (usize, usize),
     /// Mouse wheel scrolls the section most recently hovered.
     pub scroll_target: ScrollTarget,
-    /// Top row of the lower agents panel, set during render.
-    pub agents_panel_start: usize,
 
     /// Position of the tab the user is looking at, from TabUpdate.
     pub active_tab: Option<usize>,
@@ -143,6 +205,8 @@ pub struct Rail {
     /// The user refused the requested permissions; the rail cannot show or
     /// do anything until the plugin is reloaded and they are granted.
     pub permission_denied: bool,
+    /// The rail's tab is not on screen; nothing time-based is scheduled.
+    pub hidden: bool,
 
     /// Keyboard cursor over the agents list, by entry identity so it follows
     /// the entry through re-sorting.
@@ -153,40 +217,193 @@ pub struct Rail {
     /// Set when the cursor moves; the next render scrolls it into view.
     pub reveal_selection: bool,
 
-    /// Entry identities in the order last rendered.
-    pub display_order: Vec<EntryKey>,
-    /// While the pointer moves over the agents panel the rendered order is
+    /// Entry identities in the order last built.
+    display_order: Vec<EntryKey>,
+    /// While the pointer moves over the agents section the built order is
     /// kept, so a status change cannot shift rows into a pending click.
     pub hover_frozen: bool,
-    hover_timer_armed: bool,
-    hover_moved_since_arm: bool,
+    hover_until: u64,
+
+    /// Time-based content of the last frame, and the earliest pending timer.
+    pub animation: Animation,
+    wake_at: Option<u64>,
+    /// Fingerprint of the view the last render drew.
+    drawn: Option<u64>,
 
     /// Host side effects queued by state changes, drained by the plugin.
     pub pending: Vec<HostAction>,
 }
 
 impl Rail {
+    // ------------------------------------------------------------ events
+
+    /// Apply an event at time `now_ms`. Returns whether the view changed and
+    /// needs a redraw.
+    pub fn handle_event(&mut self, event: Event, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        let mut force = false;
+        match event {
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                self.permission_denied = false;
+                if !self.selectable {
+                    // The rail is glance-and-click; keep it out of focus
+                    // cycling so pane navigation skips it.
+                    self.pending.push(HostAction::SetSelectable(false));
+                }
+            }
+            Event::PermissionRequestResult(PermissionStatus::Denied) => {
+                // Stays selectable so the user can focus it to reload.
+                self.permission_denied = true;
+            }
+            Event::GlobalAttentionUpdate(global) => self.set_global_attention(global),
+            Event::PaneAttentionChanged(pane_id, attention) => {
+                self.update_pane_attention(pane_id, attention)
+            }
+            Event::TabUpdate(tabs) => self.set_tabs(tabs),
+            Event::PaneUpdate(panes) => self.set_panes(panes),
+            Event::SessionUpdate(sessions, resurrectable) => {
+                self.set_sessions(sessions, resurrectable)
+            }
+            Event::ModeUpdate(mode) => self.set_theme(mode.style.colors),
+            Event::Visible(visible) => {
+                self.hidden = !visible;
+                force = visible;
+            }
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Key(key) => {
+                if let Some(command) = RailCommand::from_key(&key) {
+                    self.run_command(command);
+                }
+            }
+            Event::Timer(_) => self.on_timer(),
+            _ => {}
+        }
+        self.plan_timers();
+        force || self.view_changed()
+    }
+
+    /// A named pipe message at time `now_ms`. Returns whether a redraw is
+    /// needed.
+    pub fn handle_pipe(&mut self, name: &str, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        if let Some(command) = RailCommand::from_pipe_name(name) {
+            if self.owns_shared_commands() {
+                self.run_command(command);
+            }
+        }
+        self.plan_timers();
+        self.view_changed()
+    }
+
+    /// Render a frame at time `now_ms` and record what it showed.
+    pub fn frame(&mut self, rows: usize, cols: usize, now_ms: u64) -> String {
+        self.now_ms = now_ms;
+        let out = crate::render::render(self, rows, cols);
+        self.drawn = Some(self.view_fingerprint());
+        self.plan_timers();
+        out
+    }
+
+    pub fn view_changed(&self) -> bool {
+        self.drawn != Some(self.view_fingerprint())
+    }
+
+    /// A cheap digest of everything the rail draws, independent of the pane
+    /// size: equal fingerprints mean an identical frame.
+    pub fn view_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.permission_denied.hash(&mut h);
+        self.palette.hash(&mut h);
+        self.current_session.hash(&mut h);
+        self.session_rows().hash(&mut h);
+        self.resurrectable.hash(&mut h);
+        let frame = self.spinner_frame();
+        for entry in &self.entries {
+            entry.session.hash(&mut h);
+            entry.pane_id.hash(&mut h);
+            entry.status.hash(&mut h);
+            entry.app.hash(&mut h);
+            entry.title.hash(&mut h);
+            entry.tab_name.hash(&mut h);
+            entry.focused.hash(&mut h);
+            crate::render::entry_message(entry).hash(&mut h);
+            crate::render::age_label(entry.since_ms, self.now_ms).hash(&mut h);
+            if entry.status == AttentionStatus::Working {
+                frame.hash(&mut h);
+            }
+        }
+        self.selected.hash(&mut h);
+        self.sessions_scroll.hash(&mut h);
+        self.agents_scroll.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn spinner_frame(&self) -> usize {
+        ((self.now_ms / SPINNER_STEP_MS) % SPINNER.len() as u64) as usize
+    }
+
+    // ------------------------------------------------------------- state
+
     pub fn set_global_attention(&mut self, global: GlobalAttention) {
-        if self.current_session != global.current_session {
+        self.set_current_session(&global.current_session);
+        self.sessions = global.sessions;
+        self.items = global
+            .items
+            .into_iter()
+            .map(|item| (item.session, item.item))
+            .collect();
+        if self.badge_colors != global.badge_colors {
+            self.badge_colors = global.badge_colors;
+            self.refresh_palette();
+        }
+        self.reconcile_agent_cache();
+        self.rebuild_entries();
+    }
+
+    fn set_current_session(&mut self, name: &str) {
+        if name.is_empty() || self.current_session == name {
+            return;
+        }
+        if !self.current_session.is_empty() {
             // PaneUpdate/TabUpdate describe only the active session; never
-            // briefly attribute the previous session's panes to the new one.
+            // attribute the previous session's panes to the new one.
             self.panes = PaneManifest::default();
             self.tabs.clear();
             self.active_tab = None;
         }
-        self.current_session = global.current_session.clone();
-        self.sessions = global.sessions.clone();
-        self.counts = global.counts;
-        self.items = global
-            .items
-            .into_iter()
-            .map(|item| (item.session.clone(), item.item))
-            .collect();
+        self.current_session = name.to_string();
+    }
 
-        // Reconcile the agent cache: remember every current reporter, drop
-        // panes that no longer exist, and retain local idle agents that are
-        // absent from the attention snapshot.
-        self.reconcile_agent_cache();
+    pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>, resurrectable: Vec<(String, Duration)>) {
+        if let Some(current) = sessions.iter().find(|s| s.is_current_session) {
+            if self.current_session.is_empty() {
+                self.set_current_session(&current.name);
+                self.rebuild_entries();
+            }
+        }
+        let live: BTreeSet<String> = sessions.into_iter().map(|s| s.name).collect();
+        let mut exited: Vec<(String, Duration)> = resurrectable
+            .into_iter()
+            .filter(|(name, _)| !live.contains(name))
+            .collect();
+        exited.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        self.live_sessions = live.into_iter().collect();
+        self.resurrectable = exited.into_iter().map(|(name, _)| name).collect();
+    }
+
+    pub fn set_theme(&mut self, styling: Styling) {
+        if self.theme != Some(styling) {
+            self.theme = Some(styling);
+            self.refresh_palette();
+        }
+    }
+
+    fn refresh_palette(&mut self) {
+        let base = match &self.theme {
+            Some(styling) => Palette::from_styling(styling),
+            None => Palette::ansi(),
+        };
+        self.palette = base.with_badge_colors(&self.badge_colors);
     }
 
     pub fn set_tabs(&mut self, tabs: Vec<TabInfo>) {
@@ -195,6 +412,7 @@ impl Rail {
             .into_iter()
             .map(|tab| (tab.position, (tab.tab_id, tab.name)))
             .collect();
+        self.rebuild_entries();
     }
 
     pub fn set_panes(&mut self, panes: PaneManifest) {
@@ -204,6 +422,7 @@ impl Rail {
                 .insert((self.current_session.clone(), id), app);
         }
         self.reconcile_agent_cache();
+        self.rebuild_entries();
     }
 
     pub fn update_pane_attention(&mut self, pane_id: PaneId, attention: PaneAttention) {
@@ -217,6 +436,7 @@ impl Rail {
                 pane.attention = attention.clone();
             }
         }
+        self.rebuild_entries();
     }
 
     fn current_reporters(&self) -> Vec<(PaneId, String)> {
@@ -257,13 +477,87 @@ impl Rail {
         self.agent_cache = live;
     }
 
-    /// Sidebar entries across all sessions: agents (always, any state, and
+    // ---------------------------------------------------------- sessions
+
+    /// Every running session: the current one first, then by name. Sessions
+    /// that did not answer the attention query carry no attention.
+    pub fn session_rows(&self) -> Vec<SessionRow> {
+        let mut names: BTreeSet<&str> = self.live_sessions.iter().map(String::as_str).collect();
+        names.extend(self.sessions.iter().map(|s| s.name.as_str()));
+        if !self.current_session.is_empty() {
+            names.insert(self.current_session.as_str());
+        }
+        let mut rows: Vec<SessionRow> = names
+            .into_iter()
+            .map(|name| SessionRow {
+                name: name.to_string(),
+                current: name == self.current_session,
+                attention: self.sessions.iter().find(|s| s.name == name).map(|s| {
+                    (
+                        aggregate(&s.attention.status, &s.attention.counts),
+                        s.attention.counts,
+                    )
+                }),
+            })
+            .collect();
+        rows.sort_by_key(|row| !row.current);
+        rows
+    }
+
+    // ----------------------------------------------------------- entries
+
+    /// The agents list, sorted by urgency.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    fn rebuild_entries(&mut self) {
+        let mut entries = self.compute_entries();
+        let now = self.now_ms;
+        let mut since = BTreeMap::new();
+        for entry in &mut entries {
+            let key = entry_key(entry);
+            let reported = reported_since(entry);
+            let start = match self.status_since.get(&key) {
+                Some((status, start)) if *status == entry.status => *start,
+                // The status changed while this rail was watching: the
+                // reported start is used only if it belongs to this change.
+                Some((_, previous)) => {
+                    if reported > *previous && reported <= now {
+                        reported
+                    } else {
+                        now
+                    }
+                }
+                None => reported,
+            };
+            entry.since_ms = start;
+            since.insert(key, (entry.status, start));
+        }
+        if self.hover_frozen && !self.display_order.is_empty() {
+            // Entries not on screen yet go after the displayed ones, still
+            // in urgency order (the sort is stable).
+            entries.sort_by_key(|entry| {
+                let key = entry_key(entry);
+                self.display_order
+                    .iter()
+                    .position(|shown| *shown == key)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        self.display_order = entries.iter().map(entry_key).collect();
+        self.status_since = since;
+        self.entries = entries;
+    }
+
+    /// Entries across all sessions: agents (always, any state, and
     /// remembered completions), plus non-agent panes whose attention is
     /// worth acting on (needs you / failed / done). Sorted by urgency.
-    pub fn sidebar_entries(&self) -> Vec<Entry> {
-        // The global snapshot intentionally centers on attention. Merge in
-        // current-session panes so agents reporting Idle remain discoverable.
+    fn compute_entries(&self) -> Vec<Entry> {
+        // The global snapshot centers on attention. Merge in current-session
+        // panes so agents reporting Idle remain discoverable.
         let mut items = self.items.clone();
+        let mut focused: Option<PaneId> = None;
         for (position, panes) in &self.panes.panes {
             let (tab_id, tab_name) = self
                 .tabs
@@ -272,6 +566,12 @@ impl Rail {
                 .unwrap_or((*position, format!("Tab #{}", position + 1)));
             for pane in panes {
                 let id = pane_id_of(pane);
+                if pane.is_focused
+                    && Some(*position) == self.active_tab
+                    && !(pane.is_plugin && Some(pane.id) == self.own_plugin_id)
+                {
+                    focused = Some(id);
+                }
                 if items
                     .iter()
                     .any(|(session, item)| session == &self.current_session && item.pane_id == id)
@@ -287,11 +587,7 @@ impl Rail {
                     &pane.attention.status,
                     pane.attention.remembered.as_ref().map(|r| r.status),
                 );
-                let urgent = matches!(
-                    status,
-                    AttentionStatus::NeedsYou | AttentionStatus::Failed | AttentionStatus::Done
-                );
-                if app.is_some() || urgent {
+                if app.is_some() || is_urgent(&status) {
                     items.push((
                         self.current_session.clone(),
                         AttentionItem {
@@ -309,8 +605,7 @@ impl Rail {
         let mut entries: Vec<Entry> = Vec::new();
         for (session, item) in &items {
             let cached_app = self.agent_cache.get(&(session.clone(), item.pane_id));
-            let reporting_app = reporter_app(&item.attention);
-            let app = reporting_app.or_else(|| cached_app.cloned());
+            let app = reporter_app(&item.attention).or_else(|| cached_app.cloned());
             let is_agent = app.is_some();
 
             // The remembered completion supplements the live state, never
@@ -319,17 +614,11 @@ impl Rail {
             // that went idle keeps showing what was worth remembering.
             let status = display_status(
                 &item.attention.status,
-                item.attention.remembered.as_ref().map(|r| r.status.clone()),
+                item.attention.remembered.as_ref().map(|r| r.status),
             );
-
-            let urgent = matches!(
-                status,
-                AttentionStatus::NeedsYou | AttentionStatus::Failed | AttentionStatus::Done
-            );
-            if !is_agent && !urgent {
+            if !is_agent && !is_urgent(&status) {
                 continue;
             }
-
             entries.push(Entry {
                 session: session.clone(),
                 pane_id: item.pane_id,
@@ -340,68 +629,52 @@ impl Rail {
                 tab_id: item.tab_id,
                 status,
                 attention: item.attention.clone(),
+                since_ms: 0,
+                focused: *session == self.current_session && Some(item.pane_id) == focused,
             });
         }
         entries.sort_by(|a, b| {
-            crate::status::status_rank(&b.status)
-                .cmp(&crate::status::status_rank(&a.status))
+            status_rank(&b.status)
+                .cmp(&status_rank(&a.status))
                 .then_with(|| b.is_agent.cmp(&a.is_agent))
                 .then_with(|| a.app.cmp(&b.app).then_with(|| a.title.cmp(&b.title)))
                 .then_with(|| a.session.cmp(&b.session))
                 .then_with(|| a.tab_id.cmp(&b.tab_id))
                 .then_with(|| a.pane_id.cmp(&b.pane_id))
         });
-        if self.hover_frozen && !self.display_order.is_empty() {
-            // Entries not on screen yet go after the displayed ones, still
-            // in urgency order (the sort is stable).
-            entries.sort_by_key(|entry| {
-                let key = entry_key(entry);
-                self.display_order
-                    .iter()
-                    .position(|shown| *shown == key)
-                    .unwrap_or(usize::MAX)
-            });
-        }
         entries
     }
 
-    /// Entries for rendering, plus the cursor's index among them. Records
-    /// the displayed order for hover freezing.
-    pub fn entries_for_render(&mut self) -> (Vec<Entry>, Option<usize>) {
-        let entries = self.sidebar_entries();
-        self.display_order = entries.iter().map(entry_key).collect();
-        let cursor = self.resolve_cursor(&entries);
-        (entries, cursor)
-    }
+    // ------------------------------------------------------------ cursor
 
-    /// Locate the selected entry; if it vanished, move the cursor to the
-    /// entry now at its last index (or the last entry).
-    fn resolve_cursor(&mut self, entries: &[Entry]) -> Option<usize> {
+    /// The cursor's index in the agents list. If the selected entry
+    /// vanished, the cursor moves to the entry now at its last index.
+    pub fn resolve_cursor(&mut self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
-        if let Some(index) = entries.iter().position(|e| entry_key(e) == *selected) {
+        if let Some(index) = self.entries.iter().position(|e| entry_key(e) == *selected) {
             self.selected_index = index;
             return Some(index);
         }
-        if entries.is_empty() {
+        if self.entries.is_empty() {
             self.selected = None;
             self.selected_index = 0;
             return None;
         }
-        let index = self.selected_index.min(entries.len() - 1);
-        self.selected = Some(entry_key(&entries[index]));
+        let index = self.selected_index.min(self.entries.len() - 1);
+        self.selected = Some(entry_key(&self.entries[index]));
         self.selected_index = index;
         Some(index)
     }
 
-    fn select(&mut self, entries: &[Entry], index: usize) {
-        self.selected = Some(entry_key(&entries[index]));
+    fn select(&mut self, index: usize) {
+        self.selected = Some(entry_key(&self.entries[index]));
         self.selected_index = index;
         self.reveal_selection = true;
     }
 
-    /// Whether this instance should act on a command that may have been
-    /// delivered to every rail instance (one per tab): only the instance in
-    /// the tab the user is looking at does.
+    /// Whether this instance should act on a command delivered to every
+    /// rail instance (one per tab): only the instance in the tab the user is
+    /// looking at does.
     pub fn owns_shared_commands(&self) -> bool {
         let Some(own_id) = self.own_plugin_id else {
             return false;
@@ -415,141 +688,140 @@ impl Rail {
         own_tab.is_some() && own_tab == self.active_tab
     }
 
-    /// A named pipe message. Returns whether a re-render is needed.
-    pub fn handle_pipe(&mut self, name: &str) -> bool {
-        match RailCommand::from_pipe_name(name) {
-            Some(command) if self.owns_shared_commands() => self.run_command(command),
-            _ => false,
+    pub fn run_command(&mut self, command: RailCommand) {
+        if self.entries.is_empty() {
+            return;
         }
-    }
-
-    /// A key pressed while the rail pane is focused.
-    pub fn handle_key(&mut self, key: &KeyWithModifier) -> bool {
-        match RailCommand::from_key(key) {
-            Some(command) => self.run_command(command),
-            None => false,
-        }
-    }
-
-    pub fn run_command(&mut self, command: RailCommand) -> bool {
-        let entries = self.sidebar_entries();
-        if entries.is_empty() {
-            return false;
-        }
-        let cursor = self.resolve_cursor(&entries);
-        let last = entries.len() - 1;
+        let cursor = self.resolve_cursor();
+        let last = self.entries.len() - 1;
         match command {
-            RailCommand::Next => {
-                let index = cursor.map_or(0, |i| (i + 1).min(last));
-                self.select(&entries, index);
-            }
-            RailCommand::Prev => {
-                let index = cursor.map_or(last, |i| i.saturating_sub(1));
-                self.select(&entries, index);
-            }
+            RailCommand::Next => self.select(cursor.map_or(0, |i| (i + 1).min(last))),
+            RailCommand::Prev => self.select(cursor.map_or(last, |i| i.saturating_sub(1))),
             RailCommand::Open => {
-                let Some(index) = cursor else {
-                    return false;
-                };
-                self.activate_entry(&entries[index]);
+                if let Some(index) = cursor {
+                    self.activate_entry(index);
+                }
             }
             RailCommand::JumpUrgent => {
-                let Some(index) = most_urgent(&entries) else {
-                    return false;
-                };
-                self.select(&entries, index);
-                self.activate_entry(&entries[index]);
+                if let Some(index) = most_urgent(&self.entries) {
+                    self.select(index);
+                    self.activate_entry(index);
+                }
             }
         }
-        true
     }
 
-    fn activate_entry(&mut self, entry: &Entry) {
-        self.activate(&Hit::Item {
+    fn activate_entry(&mut self, index: usize) {
+        let entry = &self.entries[index];
+        let hit = Hit::Item {
             session: entry.session.clone(),
             pane_id: entry.pane_id,
-        });
+        };
+        self.activate(&hit);
     }
 
-    /// The hover-freeze timer fired. Returns whether a re-render is needed.
-    pub fn on_timer(&mut self) -> bool {
-        self.hover_timer_armed = false;
-        if self.hover_frozen && self.hover_moved_since_arm {
-            self.arm_hover_timer();
-            return false;
+    // ------------------------------------------------------------ timers
+
+    fn on_timer(&mut self) {
+        if self.wake_at.is_some_and(|at| self.now_ms + 20 >= at) {
+            self.wake_at = None;
         }
-        std::mem::replace(&mut self.hover_frozen, false)
-    }
-
-    fn arm_hover_timer(&mut self) {
-        self.hover_timer_armed = true;
-        self.hover_moved_since_arm = false;
-        self.pending.push(HostAction::ArmTimer(HOVER_FREEZE_MS));
-    }
-
-    /// Track pointer motion for hover freezing. Returns whether a re-render
-    /// is needed (the pointer left the agents panel while it was frozen).
-    fn note_hover(&mut self, line: isize) -> bool {
-        let in_agents = line >= 0 && line as usize >= self.agents_panel_start;
-        if !in_agents {
-            return std::mem::replace(&mut self.hover_frozen, false);
+        if self.hover_frozen && self.now_ms + 20 >= self.hover_until {
+            self.hover_frozen = false;
+            self.rebuild_entries();
         }
-        self.hover_frozen = true;
-        if self.hover_timer_armed {
-            self.hover_moved_since_arm = true;
-        } else {
-            self.arm_hover_timer();
-        }
-        false
     }
 
-    pub fn handle_mouse(&mut self, mouse: Mouse) -> bool {
+    /// Arm a timer for the earliest moment something time-based changes:
+    /// the end of a hover freeze, the next spinner frame, or the next
+    /// elapsed-time label change. Nothing is armed while the rail is hidden
+    /// or shows nothing that changes over time.
+    pub fn plan_timers(&mut self) {
+        let now = self.now_ms;
+        if self.wake_at.is_some_and(|at| at + 1000 < now) {
+            // That timer's event never arrived; do not wait on it.
+            self.wake_at = None;
+        }
+        let mut next: Option<u64> = None;
+        let mut want = |at: u64| next = Some(next.map_or(at, |n: u64| n.min(at)));
+        if self.hover_frozen {
+            want(self.hover_until);
+        }
+        if !self.hidden && !self.permission_denied {
+            if self.animation.spinner {
+                want((now / SPINNER_STEP_MS + 1) * SPINNER_STEP_MS);
+            }
+            if let Some(at) = self.animation.next_label_change {
+                want(at);
+            }
+        }
+        let Some(at) = next else {
+            return;
+        };
+        if self.wake_at.is_none_or(|armed| at < armed) {
+            let delay = at.saturating_sub(now).max(50);
+            self.pending
+                .push(HostAction::ArmTimer(delay.min(u64::from(u32::MAX)) as u32));
+            self.wake_at = Some(now + delay);
+        }
+    }
+
+    // ------------------------------------------------------------- mouse
+
+    fn in_area(area: (usize, usize), row: usize) -> bool {
+        row >= area.0 && row < area.1
+    }
+
+    /// Track pointer motion: hovering the agents section holds its order.
+    fn note_hover(&mut self, line: isize) {
+        let row = line.max(0) as usize;
+        if line >= 0 && Self::in_area(self.agents_area, row) {
+            self.hover_frozen = true;
+            self.hover_until = self.now_ms + HOVER_FREEZE_MS;
+        } else if std::mem::take(&mut self.hover_frozen) {
+            self.rebuild_entries();
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: Mouse) {
         match mouse {
             Mouse::Hover(line, _) => {
                 self.set_scroll_target(line);
-                self.note_hover(line)
+                self.note_hover(line);
             }
             Mouse::LeftClick(line, column) => {
                 self.set_scroll_target(line);
-                let row = if line < 0 { 0 } else { line as usize };
+                let row = line.max(0) as usize;
                 if let Some(hit) = self.hit_at(row, column).cloned() {
                     self.activate(&hit);
-                    true
-                } else {
-                    false
                 }
             }
-            Mouse::ScrollUp(count) => {
-                self.scroll_target_by(-(count.max(1) as isize));
-                true
-            }
-            Mouse::ScrollDown(count) => {
-                self.scroll_target_by(count.max(1) as isize);
-                true
-            }
-            _ => false,
+            Mouse::ScrollUp(count) => self.scroll_target_by(-(count.max(1) as isize)),
+            Mouse::ScrollDown(count) => self.scroll_target_by(count.max(1) as isize),
+            _ => {}
         }
     }
 
     fn set_scroll_target(&mut self, line: isize) {
         let row = line.max(0) as usize;
-        if row >= self.agents_panel_start {
+        if Self::in_area(self.agents_area, row) {
             self.scroll_target = ScrollTarget::Agents;
-        } else if row >= crate::render::BODY_OFFSET {
+        } else if Self::in_area(self.sessions_area, row) {
             self.scroll_target = ScrollTarget::Sessions;
         }
     }
 
     fn scroll_target_by(&mut self, delta: isize) {
-        let scroll = match self.scroll_target {
-            ScrollTarget::Sessions => &mut self.sessions_scroll,
-            ScrollTarget::Agents => &mut self.agents_scroll,
+        let (scroll, max) = match self.scroll_target {
+            ScrollTarget::Sessions => (&mut self.sessions_scroll, self.sessions_max_scroll),
+            ScrollTarget::Agents => (&mut self.agents_scroll, self.agents_max_scroll),
         };
-        if delta < 0 {
-            *scroll = scroll.saturating_sub(delta.unsigned_abs());
+        let moved = if delta < 0 {
+            scroll.saturating_sub(delta.unsigned_abs())
         } else {
-            *scroll = scroll.saturating_add(delta as usize);
-        }
+            scroll.saturating_add(delta as usize)
+        };
+        *scroll = moved.min(max);
     }
 
     fn hit_at(&self, row: usize, column: usize) -> Option<&Hit> {
@@ -579,20 +851,62 @@ impl Rail {
                 });
             }
             Hit::Session { name } => {
-                self.pending.push(HostAction::SwitchSession(name.clone()));
+                if name != &self.current_session {
+                    self.pending.push(HostAction::SwitchSession(name.clone()));
+                }
             }
         }
     }
 }
 
+fn is_urgent(status: &AttentionStatus) -> bool {
+    matches!(
+        status,
+        AttentionStatus::NeedsYou | AttentionStatus::Failed | AttentionStatus::Done
+    )
+}
+
+/// Highest priority of `status` and all the non-zero counts.
+pub fn aggregate(status: &AttentionStatus, counts: &AttentionCounts) -> AttentionStatus {
+    if counts.needs_you > 0 {
+        return AttentionStatus::NeedsYou;
+    }
+    if counts.failed > 0 {
+        return AttentionStatus::Failed;
+    }
+    if status_rank(status) >= status_rank(&AttentionStatus::Done) {
+        return *status;
+    }
+    if counts.done > 0 {
+        return AttentionStatus::Done;
+    }
+    if counts.working > 0 {
+        return AttentionStatus::Working;
+    }
+    *status
+}
+
+/// When the displayed status began, as reported by Zellij, or 0.
+fn reported_since(entry: &Entry) -> u64 {
+    if entry.attention.status == entry.status {
+        return entry.attention.since_ms;
+    }
+    entry
+        .attention
+        .remembered
+        .as_ref()
+        .filter(|remembered| remembered.status == entry.status)
+        .map_or(0, |remembered| remembered.since_ms)
+}
+
 /// Index of the most urgent entry (needs-you, then failed, then done),
 /// earliest in list order on ties. `None` when nothing is urgent.
 pub fn most_urgent(entries: &[Entry]) -> Option<usize> {
-    let floor = crate::status::status_rank(&AttentionStatus::Done);
+    let floor = status_rank(&AttentionStatus::Done);
     let mut best: Option<(usize, u8)> = None;
     for (index, entry) in entries.iter().enumerate() {
-        let rank = crate::status::status_rank(&entry.status);
-        if rank >= floor && best.map_or(true, |(_, r)| rank > r) {
+        let rank = status_rank(&entry.status);
+        if rank >= floor && best.is_none_or(|(_, r)| rank > r) {
             best = Some((index, rank));
         }
     }
@@ -674,17 +988,13 @@ fn display_status(
     remembered: Option<AttentionStatus>,
 ) -> AttentionStatus {
     if matches!(current, AttentionStatus::NeedsYou | AttentionStatus::Failed) {
-        return current.clone();
+        return *current;
     }
-    if matches!(
-        remembered,
-        Some(AttentionStatus::NeedsYou) | Some(AttentionStatus::Failed)
-    ) {
-        return remembered.expect("checked above");
+    if let Some(remembered @ (AttentionStatus::NeedsYou | AttentionStatus::Failed)) = remembered {
+        return remembered;
     }
-    if crate::status::status_rank(current) >= crate::status::status_rank(&AttentionStatus::Working)
-    {
-        return current.clone();
+    if status_rank(current) >= status_rank(&AttentionStatus::Working) {
+        return *current;
     }
-    remembered.unwrap_or_else(|| current.clone())
+    remembered.unwrap_or(*current)
 }

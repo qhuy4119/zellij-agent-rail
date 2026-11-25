@@ -1,138 +1,183 @@
 //! Rendering for the attention rail.
 //!
-//! Structure follows herdr's sidebar: sessions occupy the upper area and the
-//! two-line agent list is anchored in a dedicated lower area.
-//!
 //! ```text
-//! ╭─ zellij ──────────────────╮
-//! │ ◉ 2 need · ✗ 1 fail       │
-//! │                           │
-//! │ Sessions                  │
-//! │▌▸ unflappable-duck current│
-//! │▌  · 2 need · 1 run        │
-//! │                           │
-//! │       (session area)      │
-//! │───────────────────────────│
-//! │ Agents (2)                 │
-//! │ ▸ unflappable-duck · #1   │
-//! │   pi · review api         │
-//! │ ✓ polished-foxglove · #2  │
-//! │   claude                  │
-//! │       (agent area)        │
-//! ╰─ click: jump · scroll ────╯
+//!  Sessions
+//!  ● larder               ◆2     current session: soft band, bold name
+//!  ◐ kilnworks            ◆1
+//!  · dotfiles                    running, attention unknown
+//!  exited
+//!  ↺ old-project                 click to resurrect
+//! ──────────────────────────────
+//!  Agents                     3
+//!  ✻ claude   #2        4m ●    one row per agent
+//!    permission?                 second muted row when there is a message
+//!  π pi       larder    now ◐
+//!  ⊙ codex    #1         2h ✓
+//!
+//!  ↵ jump · j/k move
 //! ```
 //!
-//! Status glyphs use the terminal palette; the current-session rows carry an
-//! accent bar in the left gutter rather than a background fill, so the marker
-//! reads on dark and light themes alike. Every row registers a full-width hit
-//! region at its pane-content row.
+//! Colour marks only status and app identity; everything secondary uses one
+//! muted colour, and DIM is reserved for empty-state messages. The rightmost
+//! column of each section is a thin scrollbar, drawn only when the section
+//! overflows. Every row with a target registers a full-width hit region at
+//! its pane-content row.
 //!
-//! When the pane is too small for the box, the rail degrades to one row per
-//! agent with no chrome; inside the box, an entry that does not fit in the
-//! remaining rows of its panel collapses to a single row instead of vanishing.
+//! Small panes degrade: below `MIN_FULL_ROWS` rows the rail lists agents one
+//! row each with no sections, and below `NARROW_COLS` columns it becomes a
+//! strip of status glyphs.
 
 use std::collections::BTreeMap;
 
 use zellij_tile::prelude::*;
 
-use crate::model::{Entry, Hit, Rail};
+use crate::model::{reveal_scroll, Entry, Hit, Rail, SessionRow};
+use crate::palette::Palette;
 use crate::status::*;
 
-/// Rows rendered before the body (top border, counts, spacer). Mouse events
-/// are pane-content-relative, so hit rows must account for these.
-pub const BODY_OFFSET: usize = 3;
-/// Gutter marker for the current session's rows. A foreground-only accent
-/// stays legible whatever the terminal background is.
-const CURRENT_MARK: &str = "▌";
-/// Reverse video marks the keyboard cursor; it follows the terminal theme.
-const CURSOR_ROW_STYLE: &str = "\u{1b}[7m";
+const RESET: &str = "\u{1b}[0m";
+/// Fewer rows than this get the one-row-per-agent layout.
+pub const MIN_FULL_ROWS: usize = 8;
+/// Fewer columns than this get the glyph strip.
+pub const NARROW_COLS: usize = 12;
+/// The hint footer is shown only in panes at least this tall.
+const FOOTER_MIN_ROWS: usize = 16;
 
-/// One styled piece of a line. `text` is plain; `style` is prepended and
-/// RESET appended only if the piece is actually rendered.
-struct Seg {
+// ----------------------------------------------------------------- spans
+
+/// A run of text in one style. An empty `fg` keeps the terminal default.
+#[derive(Clone)]
+struct Span {
     text: String,
-    style: &'static str,
+    fg: String,
+    bold: bool,
+    dim: bool,
 }
 
-type Line = (String, Option<Hit>);
-
-/// A logical list entry may occupy more than one row; scrolling never splits
-/// it. `compact` is the one-row form used when the full rows do not fit.
-struct PanelEntry {
-    rows: Vec<Line>,
-    compact: Line,
-}
-
-fn seg(text: impl Into<String>) -> Seg {
-    Seg {
+fn sp(text: impl Into<String>, fg: &str) -> Span {
+    Span {
         text: text.into(),
-        style: "",
+        fg: fg.to_string(),
+        bold: false,
+        dim: false,
     }
 }
 
-fn styled(text: impl Into<String>, style: &'static str) -> Seg {
-    Seg {
-        text: text.into(),
-        style,
+fn bold(text: impl Into<String>, fg: &str) -> Span {
+    Span {
+        bold: true,
+        ..sp(text, fg)
     }
 }
 
-fn seg_width(parts: &[Seg]) -> usize {
-    parts
+fn dim(text: impl Into<String>) -> Span {
+    Span {
+        dim: true,
+        ..sp(text, "")
+    }
+}
+
+fn gap(n: usize) -> Span {
+    sp(" ".repeat(n), "")
+}
+
+fn sgr(bg: Option<&str>, fg: &str, bold: bool, dim: bool) -> String {
+    let mut out = String::from("\u{1b}[0");
+    for param in [bg.unwrap_or(""), fg] {
+        if !param.is_empty() {
+            out.push(';');
+            out.push_str(param);
+        }
+    }
+    if bold {
+        out.push_str(";1");
+    }
+    if dim {
+        out.push_str(";2");
+    }
+    out.push('m');
+    out
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans
         .iter()
         .map(|s| graphemes::display_width(&s.text))
         .sum()
 }
 
-/// Compose segments into exactly `width` display columns: truncates the tail
-/// (with an ellipsis on the last kept segment) and pads with spaces.
-fn compose(parts: Vec<Seg>, width: usize) -> String {
+/// Paint spans into exactly `width` columns on background `bg`. `left` is
+/// truncated with an ellipsis to leave room for `right`; `right` is dropped
+/// when it would not leave at least one column for `left`.
+fn paint(left: &[Span], right: &[Span], width: usize, bg: Option<&str>) -> String {
+    let mut right_w = spans_width(right);
+    let right = if right_w + 1 > width {
+        right_w = 0;
+        &[][..]
+    } else {
+        right
+    };
+    let budget = width - right_w;
     let mut out = String::new();
-    let mut used = 0usize;
-    for part in &parts {
-        let w = graphemes::display_width(&part.text);
-        if used + w > width {
-            let budget = width.saturating_sub(used);
-            if budget > 0 {
-                let cut = graphemes::truncate_end(&part.text, budget, "…").into_owned();
-                if !cut.is_empty() {
-                    out.push_str(part.style);
-                    out.push_str(&cut);
-                    out.push_str(RESET);
-                    used += graphemes::display_width(&cut);
-                }
+    let mut used = 0;
+    for span in left {
+        if span.text.is_empty() {
+            continue;
+        }
+        let w = graphemes::display_width(&span.text);
+        if used + w > budget {
+            let room = budget - used;
+            let cut = graphemes::truncate_end(&span.text, room, "…");
+            if room > 0 && !cut.is_empty() {
+                out.push_str(&sgr(bg, &span.fg, span.bold, span.dim));
+                out.push_str(&cut);
+                used += graphemes::display_width(&cut);
             }
             break;
         }
-        if !part.text.is_empty() {
-            out.push_str(part.style);
-            out.push_str(&part.text);
-            out.push_str(RESET);
-        }
+        out.push_str(&sgr(bg, &span.fg, span.bold, span.dim));
+        out.push_str(&span.text);
         used += w;
     }
-    if used < width {
-        out.push_str(&" ".repeat(width - used));
+    if used < budget {
+        out.push_str(&sgr(bg, "", false, false));
+        out.push_str(&" ".repeat(budget - used));
     }
+    for span in right {
+        out.push_str(&sgr(bg, &span.fg, span.bold, span.dim));
+        out.push_str(&span.text);
+    }
+    out.push_str(RESET);
     out
 }
 
-/// Compose with the last segment right-aligned instead of padded.
-fn compose_lr(left: Vec<Seg>, right: Vec<Seg>, width: usize) -> String {
-    let right_w = seg_width(&right);
-    if right_w >= width {
-        return compose(right, width);
-    }
-    let mut line = compose(left, width - right_w);
-    for part in &right {
-        if !part.text.is_empty() {
-            line.push_str(part.style);
-            line.push_str(&part.text);
-            line.push_str(RESET);
+/// One painted row of a section, without its scrollbar column.
+#[derive(Clone)]
+struct Row {
+    text: String,
+    bg: Option<String>,
+    hit: Option<Hit>,
+}
+
+impl Row {
+    fn plain(text: String) -> Row {
+        Row {
+            text,
+            bg: None,
+            hit: None,
         }
     }
-    line
 }
+
+/// An agent entry may occupy more than one row; scrolling never splits it,
+/// and when its full form does not fit it collapses to its first row.
+struct PanelEntry {
+    rows: Vec<Row>,
+    spins: bool,
+    label_change: Option<u64>,
+}
+
+// ------------------------------------------------------------ text helpers
 
 /// Make externally supplied text (session, tab, pane and app names, status
 /// messages) safe to place in a fixed-width cell. Line and tab breaks become
@@ -154,22 +199,6 @@ pub(crate) fn display_text(text: &str) -> String {
     sanitize_display_text(&spaced)
 }
 
-/// A copy of `entry` with every displayed string passed through
-/// `display_text`. Hits keep using the original entry, since the session
-/// name must reach Zellij unaltered to switch to it.
-fn display_entry(entry: &Entry) -> Entry {
-    let mut shown = entry.clone();
-    shown.session = display_text(&entry.session);
-    shown.app = entry.app.as_deref().map(display_text);
-    shown.title = display_text(&entry.title);
-    shown.tab_name = display_text(&entry.tab_name);
-    shown.attention.text = display_text(&entry.attention.text);
-    if let Some(remembered) = shown.attention.remembered.as_mut() {
-        remembered.text = display_text(&remembered.text);
-    }
-    shown
-}
-
 /// Short tag telling apart panes that share an identity. Terminal and plugin
 /// pane ids are separate number spaces, so the tags must differ in form.
 pub(crate) fn pane_tag(pane_id: PaneId) -> String {
@@ -177,26 +206,6 @@ pub(crate) fn pane_tag(pane_id: PaneId) -> String {
         PaneId::Terminal(id) => format!("p{id}"),
         PaneId::Plugin(id) => format!("plugin {id}"),
     }
-}
-
-/// Highest priority of `status` and all the non-zero counts.
-fn aggregate(status: &AttentionStatus, counts: &AttentionCounts) -> AttentionStatus {
-    if counts.needs_you > 0 {
-        return AttentionStatus::NeedsYou;
-    }
-    if counts.failed > 0 {
-        return AttentionStatus::Failed;
-    }
-    if status_rank(status) >= status_rank(&AttentionStatus::Done) {
-        return status.clone();
-    }
-    if counts.done > 0 {
-        return AttentionStatus::Done;
-    }
-    if counts.working > 0 {
-        return AttentionStatus::Working;
-    }
-    status.clone()
 }
 
 /// Compact Zellij's auto-generated tab names without losing the location.
@@ -212,477 +221,38 @@ fn tab_context(name: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-// ---------------------------------------------------------------------------
-
-pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
-    rail.hits.clear();
-
-    if rail.permission_denied {
-        return render_permission_denied(rows, cols);
-    }
-
-    if rows == 0 || cols < 3 {
-        rail.agents_panel_start = 0;
+/// Time since `since_ms`, coarsely: "now" under a minute, then minutes,
+/// hours, days. Empty when the start is unknown.
+pub(crate) fn age_label(since_ms: u64, now_ms: u64) -> String {
+    if since_ms == 0 {
         return String::new();
     }
-    if rows < 9 || cols < 12 {
-        return render_compact(rail, rows, cols);
-    }
-
-    let inner = cols.saturating_sub(2); // between the box borders
-    let mut session_entries: Vec<PanelEntry> = Vec::new();
-
-    // ---- SESSIONS (top panel) ----
-    let current_attention = rail
-        .sessions
-        .iter()
-        .find(|s| s.name == rail.current_session)
-        .map(|s| s.attention.clone());
-    let current_name = display_text(&rail.current_session);
-
-    let (glyph, color) = status_glyph(&match &current_attention {
-        Some(a) => aggregate(&a.status, &a.counts),
-        None => AttentionStatus::Idle,
-    });
-    let current_counts = current_attention
-        .as_ref()
-        .map(|a| session_counts_right(&a.counts))
-        .unwrap_or_default();
-    let current = Row::new((glyph, color), current_name.clone(), None)
-        .gutter(styled(CURRENT_MARK, C_ACCENT))
-        .style(BOLD)
-        .right("current");
-    let mut current_rows = vec![row_line(current, inner)];
-    if !current_counts.is_empty() {
-        let counts_line = compose(
-            vec![
-                styled(CURRENT_MARK, C_ACCENT),
-                seg("  "),
-                styled(format!("· {current_counts}"), DIM),
-            ],
-            inner,
-        );
-        current_rows.push((counts_line, None));
-    }
-    let current_compact = compact_session_line(
-        styled(CURRENT_MARK, C_ACCENT),
-        (glyph, color),
-        &current_name,
-        if current_counts.is_empty() {
-            "current"
-        } else {
-            &current_counts
-        },
-        inner,
-    );
-    session_entries.push(PanelEntry {
-        rows: current_rows,
-        compact: (current_compact, None),
-    });
-
-    // Each other Zellij session has a state row and dim secondary counts.
-    for session in rail
-        .sessions
-        .iter()
-        .filter(|s| s.name != rail.current_session)
-    {
-        let (glyph, color) = status_glyph(&aggregate(
-            &session.attention.status,
-            &session.attention.counts,
-        ));
-        let hit = Hit::Session {
-            name: session.name.clone(),
-        };
-        let name = display_text(&session.name);
-        let row = Row::new((glyph, color), name.clone(), Some(hit.clone())).style(BOLD);
-        let mut rows = vec![row_line(row, inner)];
-        let counts = session_counts_right(&session.attention.counts);
-        if !counts.is_empty() {
-            rows.push((
-                compose(vec![seg("   "), styled(format!("· {counts}"), DIM)], inner),
-                Some(hit.clone()),
-            ));
-        }
-        let compact = compact_session_line(seg(" "), (glyph, color), &name, &counts, inner);
-        session_entries.push(PanelEntry {
-            rows,
-            compact: (compact, Some(hit)),
-        });
-    }
-
-    // ---- AGENTS (bottom panel) ----
-    let (entries, cursor) = rail.entries_for_render();
-    let agents = AgentList::build(entries);
-    let mut agent_entries: Vec<PanelEntry> = Vec::new();
-    if agents.items.is_empty() {
-        let line = compose(vec![seg("   "), styled("no agents reporting", DIM)], inner);
-        agent_entries.push(PanelEntry {
-            rows: vec![(line.clone(), None)],
-            compact: (line, None),
-        });
-    }
-
-    for (shown, hit) in &agents.items {
-        let (glyph, color) = status_glyph(&shown.status);
-        let identity = entry_identity(shown);
-        let duplicate = agents.is_duplicate(shown);
-        let tag = pane_tag(shown.pane_id);
-        let put_pane_tag_in_context = duplicate
-            && 3 + graphemes::display_width(&identity) + 3 + graphemes::display_width(&tag)
-                > inner;
-        let label_identity = if duplicate && !put_pane_tag_in_context {
-            format!("{identity} · {tag}")
-        } else {
-            identity.clone()
-        };
-
-        let message = entry_message(shown);
-        let label = if message.is_empty() {
-            label_identity
-        } else {
-            format!("{label_identity} · {message}")
-        };
-
-        let context = agent_context(shown, put_pane_tag_in_context, inner);
-        let context_row = Row::new((glyph, color), context, Some(hit.clone())).style(DIM);
-        let context_line = row_line(context_row, inner);
-        let label_line = compose(vec![seg("   "), styled(label.clone(), BOLD)], inner);
-
-        // One-row form: the identity leads, the location trails and is the
-        // first thing truncated.
-        let mut compact = vec![
-            seg(" "),
-            styled(glyph, color),
-            seg(" "),
-            styled(label, BOLD),
-        ];
-        let short_context = tab_context(&shown.tab_name).unwrap_or_else(|| shown.session.clone());
-        let short_context = if duplicate && put_pane_tag_in_context {
-            format!("{short_context} · {tag}")
-        } else {
-            short_context
-        };
-        if !short_context.is_empty() {
-            compact.push(styled(format!(" · {short_context}"), DIM));
-        }
-        agent_entries.push(PanelEntry {
-            rows: vec![context_line, (label_line, Some(hit.clone()))],
-            compact: (compose(compact, inner), Some(hit.clone())),
-        });
-    }
-
-    if let Some(index) = cursor {
-        if let Some(entry) = agent_entries.get_mut(index) {
-            for (line, _) in &mut entry.rows {
-                *line = cursor_row(line);
-            }
-        }
-    }
-
-    // Keep the same top/bottom balance as the reference sidebars. The agents
-    // panel gets the lower 45%; the divider is part of the fixed body.
-    let body_rows = rows.saturating_sub(BODY_OFFSET + 1); // top chrome + footer
-    let (sessions_height, divider_rows, agents_height) = panel_heights(body_rows);
-    if let Some(index) = cursor {
-        if std::mem::take(&mut rail.reveal_selection) {
-            let entry_rows: Vec<usize> = agent_entries.iter().map(|e| e.rows.len()).collect();
-            rail.agents_scroll = crate::model::reveal_scroll(
-                rail.agents_scroll,
-                index,
-                &entry_rows,
-                agents_height.saturating_sub(1), // minus the panel header
-            );
-        }
-    }
-    let agents_top = BODY_OFFSET + sessions_height + divider_rows;
-    rail.agents_panel_start = agents_top;
-
-    let mut out = String::new();
-    let mut hits = Vec::new();
-
-    out.push_str(&boxed_top(cols, "zellij"));
-    out.push('\n');
-
-    let mut counts_segs = vec![seg(" ")];
-    counts_segs.extend(counts_segments(&rail.counts));
-    push_boxed_line(&mut out, &compose(counts_segs, inner), inner);
-    push_boxed_line(&mut out, &" ".repeat(inner), inner);
-
-    draw_panel(
-        &mut out,
-        &session_entries,
-        "Sessions",
-        None,
-        &mut rail.sessions_scroll,
-        BODY_OFFSET,
-        sessions_height,
-        inner,
-        cols,
-        &mut hits,
-    );
-
-    for _ in 0..divider_rows {
-        let divider = compose(vec![styled("─".repeat(inner), DIM)], inner);
-        push_boxed_line(&mut out, &divider, inner);
-    }
-
-    draw_panel(
-        &mut out,
-        &agent_entries,
-        "Agents",
-        Some(agents.known_agents),
-        &mut rail.agents_scroll,
-        agents_top,
-        agents_height,
-        inner,
-        cols,
-        &mut hits,
-    );
-
-    rail.hits = hits;
-    out.push_str(&boxed_bottom(cols, "click: jump · scroll"));
-    out
-}
-
-/// Sidebar entries prepared for display: each display-safe entry paired with
-/// the hit built from the original, plus the duplicate-identity index.
-struct AgentList {
-    items: Vec<(Entry, Hit)>,
-    known_agents: usize,
-    identity_counts: BTreeMap<(String, String, String), usize>,
-}
-
-impl AgentList {
-    fn build(entries: Vec<Entry>) -> AgentList {
-        let known_agents = entries.iter().filter(|e| e.is_agent).count();
-        let items: Vec<(Entry, Hit)> = entries
-            .iter()
-            .map(|entry| {
-                let hit = Hit::Item {
-                    session: entry.session.clone(),
-                    pane_id: entry.pane_id,
-                };
-                (display_entry(entry), hit)
-            })
-            .collect();
-        let mut identity_counts = BTreeMap::new();
-        for (shown, _) in &items {
-            *identity_counts.entry(identity_key(shown)).or_insert(0) += 1;
-        }
-        AgentList {
-            items,
-            known_agents,
-            identity_counts,
-        }
-    }
-
-    fn is_duplicate(&self, shown: &Entry) -> bool {
-        self.identity_counts
-            .get(&identity_key(shown))
-            .copied()
-            .unwrap_or(0)
-            > 1
+    let secs = now_ms.saturating_sub(since_ms) / 1000;
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
     }
 }
 
-fn identity_key(shown: &Entry) -> (String, String, String) {
-    (
-        entry_identity(shown),
-        shown.session.clone(),
-        shown.tab_name.clone(),
-    )
-}
-
-/// Chrome-less layout for panes too small for the box: one row per agent,
-/// glyph and identity only, honoring the agents scroll offset.
-fn render_compact(rail: &mut Rail, rows: usize, cols: usize) -> String {
-    let (entries, _) = rail.entries_for_render();
-    let agents = AgentList::build(entries);
-    rail.agents_panel_start = 0;
-    rail.scroll_target = crate::model::ScrollTarget::Agents;
-
-    let max_scroll = agents.items.len().saturating_sub(rows);
-    rail.agents_scroll = rail.agents_scroll.min(max_scroll);
-
-    let mut lines: Vec<String> = Vec::with_capacity(rows);
-    if agents.items.is_empty() {
-        lines.push(compose(vec![styled("· no agents", DIM)], cols));
+/// When `age_label(since_ms, ·)` next changes, after `now_ms`.
+pub(crate) fn next_label_change(since_ms: u64, now_ms: u64) -> Option<u64> {
+    if since_ms == 0 {
+        return None;
     }
-    for (shown, hit) in agents.items.iter().skip(rail.agents_scroll).take(rows) {
-        let (glyph, color) = status_glyph(&shown.status);
-        let mut identity = entry_identity(shown);
-        if agents.is_duplicate(shown) {
-            identity = format!("{identity} · {}", pane_tag(shown.pane_id));
-        }
-        let mut parts = vec![styled(glyph, color), seg(" "), styled(identity, BOLD)];
-        let message = entry_message(shown);
-        if !message.is_empty() {
-            parts.push(styled(format!(" · {message}"), DIM));
-        }
-        rail.hits.push((lines.len(), 0, cols, hit.clone()));
-        lines.push(compose(parts, cols));
-    }
-    while lines.len() < rows {
-        lines.push(" ".repeat(cols));
-    }
-    lines.join("\n")
-}
-
-fn panel_heights(body_rows: usize) -> (usize, usize, usize) {
-    let divider = usize::from(body_rows >= 5);
-    let panel_rows = body_rows.saturating_sub(divider);
-    // A sessions panel needs a header plus at least one row to show anything;
-    // below that, all rows go to the agents.
-    if panel_rows <= 4 {
-        return (0, 0, body_rows);
-    }
-
-    let sessions = ((panel_rows * 11 + 19) / 20).clamp(2, panel_rows - 3);
-    (sessions, divider, panel_rows - sessions)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_panel(
-    out: &mut String,
-    entries: &[PanelEntry],
-    title: &str,
-    count: Option<usize>,
-    scroll: &mut usize,
-    top: usize,
-    height: usize,
-    inner: usize,
-    cols: usize,
-    hits: &mut Vec<(usize, usize, usize, Hit)>,
-) {
-    if height == 0 {
-        return;
-    }
-
-    let header = section_header(title, count, inner);
-    push_boxed_line(out, &header, inner);
-    let content_height = height.saturating_sub(1);
-    let max_scroll = max_entry_scroll(entries, content_height);
-    *scroll = (*scroll).min(max_scroll);
-
-    let mut used_rows = 0;
-    for entry in entries.iter().skip(*scroll) {
-        let remaining = content_height - used_rows;
-        if remaining == 0 {
-            break;
-        }
-        let lines: &[Line] = if entry.rows.len() <= remaining {
-            &entry.rows
-        } else {
-            std::slice::from_ref(&entry.compact)
-        };
-        for (line, hit) in lines {
-            push_boxed_line(out, line, inner);
-            if let Some(hit) = hit {
-                hits.push((top + 1 + used_rows, 0, cols, hit.clone()));
-            }
-            used_rows += 1;
-        }
-    }
-    while used_rows < content_height {
-        push_boxed_line(out, &" ".repeat(inner), inner);
-        used_rows += 1;
-    }
-}
-
-/// Smallest offset at which the tail of the list fits at full height. The
-/// last entry always stays reachable, collapsed to one row if necessary.
-fn max_entry_scroll(entries: &[PanelEntry], content_height: usize) -> usize {
-    let mut remaining: usize = entries.iter().map(|entry| entry.rows.len()).sum();
-    let mut scroll = 0;
-    while remaining > content_height && scroll + 1 < entries.len() {
-        remaining = remaining.saturating_sub(entries[scroll].rows.len());
-        scroll += 1;
-    }
-    scroll
-}
-
-fn push_boxed_line(out: &mut String, line: &str, inner: usize) {
-    out.push('│');
-    out.push_str(line);
-    let used = graphemes::display_width(line);
-    out.push_str(&" ".repeat(inner.saturating_sub(used)));
-    out.push('│');
-    out.push('\n');
-}
-
-/// One-row session entry: name first, counts trailing so they truncate first.
-fn compact_session_line(
-    gutter: Seg,
-    glyph: (&'static str, &'static str),
-    name: &str,
-    trailing: &str,
-    inner: usize,
-) -> String {
-    let mut parts = vec![
-        gutter,
-        styled(glyph.0, glyph.1),
-        seg(" "),
-        styled(name, BOLD),
-    ];
-    if !trailing.is_empty() {
-        parts.push(styled(format!(" · {trailing}"), DIM));
-    }
-    compose(parts, inner)
-}
-
-/// Mark the keyboard cursor row, keeping the mark through the
-/// segment-level resets emitted by `compose`.
-fn cursor_row(line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 16);
-    out.push_str(CURSOR_ROW_STYLE);
-    out.push_str(&line.replace(RESET, &format!("{RESET}{CURSOR_ROW_STYLE}")));
-    out.push_str(RESET);
-    out
-}
-
-/// Without its permissions the rail receives no state, so it explains how
-/// to recover instead of rendering an empty-looking list.
-fn render_permission_denied(rows: usize, cols: usize) -> String {
-    if rows == 0 || cols < 6 {
-        return String::new();
-    }
-    let inner = cols - 2;
-    let message = "permissions denied — focus this pane and reload the plugin to grant them";
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in message.split(' ') {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if graphemes::display_width(&candidate) + 1 > inner && !current.is_empty() {
-            lines.push(std::mem::replace(&mut current, word.to_string()));
-        } else {
-            current = candidate;
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-
-    let mut out = boxed_top(cols, "zellij");
-    let body_rows = rows.saturating_sub(2);
-    for i in 0..body_rows {
-        out.push('\n');
-        let text = match i.checked_sub(1).and_then(|n| lines.get(n)) {
-            Some(text) => compose(vec![seg(" "), styled(text.clone(), C_FAILED)], inner),
-            None => " ".repeat(inner),
-        };
-        out.push('│');
-        out.push_str(&text);
-        out.push('│');
-    }
-    if rows >= 2 {
-        out.push('\n');
-        out.push_str(&boxed_bottom(cols, "permissions denied"));
-    }
-    out
+    let age = now_ms.saturating_sub(since_ms);
+    let unit = if age < 3_600_000 {
+        60_000
+    } else if age < 86_400_000 {
+        3_600_000
+    } else {
+        86_400_000
+    };
+    Some(since_ms + (age / unit + 1) * unit)
 }
 
 fn entry_identity(entry: &Entry) -> String {
@@ -696,11 +266,11 @@ fn entry_identity(entry: &Entry) -> String {
         .unwrap_or_else(|| "pane".to_string())
 }
 
-/// The message shown beside an entry's identity. It always describes the
-/// displayed status: when that status comes from the remembered record
-/// rather than the live one, the live text and detail (progress, exit code,
-/// blocked kind) belong to a different state and are not used.
-fn entry_message(entry: &Entry) -> String {
+/// The message shown under an entry. It always describes the displayed
+/// status: when that status comes from the remembered record rather than
+/// the live one, the live text and detail (progress, exit code, blocked
+/// kind) belong to a different state and are not used.
+pub(crate) fn entry_message(entry: &Entry) -> String {
     let live = (entry.attention.status == entry.status).then_some(&entry.attention);
     let text = match live {
         Some(attention) => attention.text.clone(),
@@ -712,6 +282,7 @@ fn entry_message(entry: &Entry) -> String {
             .map(|remembered| remembered.text.clone())
             .unwrap_or_default(),
     };
+    let text = display_text(&text).trim().to_string();
     if !text.is_empty() && text != status_label(&entry.status) {
         text
     } else {
@@ -719,172 +290,8 @@ fn entry_message(entry: &Entry) -> String {
     }
 }
 
-fn agent_context(entry: &Entry, include_pane_id: bool, inner: usize) -> String {
-    let max_context = inner.saturating_sub(3); // indent, state glyph, space
-    let mut session = entry.session.clone();
-    let mut tab = tab_context(&entry.tab_name);
-    let pane = include_pane_id.then(|| pane_tag(entry.pane_id));
-
-    let context_width = |session: &str, tab: &Option<String>, pane: &Option<String>| {
-        let mut parts = Vec::new();
-        if !session.is_empty() {
-            parts.push(session.to_string());
-        }
-        if let Some(tab) = tab {
-            parts.push(tab.clone());
-        }
-        if let Some(pane) = pane {
-            parts.push(pane.clone());
-        }
-        graphemes::display_width(&parts.join(" · "))
-    };
-
-    // Preserve session context and the duplicate tag. A long tab name is the
-    // first thing to shorten when the dim location row runs out of room.
-    if context_width(&session, &tab, &pane) > max_context && pane.is_some() {
-        tab = None;
-    }
-    if context_width(&session, &tab, &pane) > max_context {
-        if let Some(tab_text) = tab.as_mut() {
-            let session_width = if session.is_empty() {
-                0
-            } else {
-                graphemes::display_width(&session) + 3
-            };
-            let pane_width = pane
-                .as_ref()
-                .map(|pane| 3 + graphemes::display_width(pane))
-                .unwrap_or(0);
-            let budget = max_context.saturating_sub(session_width + pane_width);
-            if budget == 0 {
-                tab = None;
-            } else {
-                *tab_text = graphemes::truncate_end(tab_text, budget, "…").into_owned();
-            }
-        }
-    }
-    if context_width(&session, &tab, &pane) > max_context && !session.is_empty() {
-        let suffix_width = tab
-            .as_ref()
-            .map(|tab| 3 + graphemes::display_width(tab))
-            .unwrap_or(0)
-            + pane
-                .as_ref()
-                .map(|pane| 3 + graphemes::display_width(pane))
-                .unwrap_or(0);
-        session = graphemes::truncate_end(&session, max_context.saturating_sub(suffix_width), "…")
-            .into_owned();
-    }
-
-    let mut parts = Vec::new();
-    if !session.is_empty() {
-        parts.push(session);
-    }
-    if let Some(tab) = tab {
-        parts.push(tab);
-    }
-    if let Some(pane) = pane {
-        parts.push(pane);
-    }
-    parts.join(" · ")
-}
-
-/// `╭─ title ───────────╮`, exactly `cols` wide.
-fn boxed_top(cols: usize, title: &str) -> String {
-    let title_w = graphemes::display_width(title);
-    // overhead: "╭─ " (3) + " " (1) + "╮" (1) = 5
-    let dots = cols.saturating_sub(title_w + 5);
-    compose(
-        vec![
-            seg("╭─ "),
-            styled(title, C_ACCENT),
-            styled(format!(" {}╮", "─".repeat(dots)), DIM),
-        ],
-        cols,
-    )
-}
-
-/// `╰─ hint ───────────╯`, exactly `cols` wide.
-fn boxed_bottom(cols: usize, hint: &str) -> String {
-    let budget = cols.saturating_sub(5);
-    let hint_fit = if graphemes::display_width(hint) > budget {
-        graphemes::truncate_end(hint, budget, "…").into_owned()
-    } else {
-        hint.to_string()
-    };
-    let fit_w = graphemes::display_width(&hint_fit);
-    // overhead: "╰─ " (3) + " " + "╯" (1) = 5
-    let dots = ((cols as isize) - ((fit_w + 5) as isize)).max(0) as usize;
-    compose(
-        vec![
-            seg("╰─ "),
-            styled(hint_fit, DIM),
-            styled(format!(" {}╯", "─".repeat(dots)), DIM),
-        ],
-        cols,
-    )
-}
-
-/// One body row.
-struct Row {
-    gutter: Seg,
-    glyph: (&'static str, &'static str), // (char, color)
-    title: String,
-    title_style: &'static str,
-    right: Vec<Seg>,
-    hit: Option<Hit>,
-}
-
-impl Row {
-    fn new(glyph: (&'static str, &'static str), title: impl Into<String>, hit: Option<Hit>) -> Row {
-        Row {
-            gutter: seg(" "),
-            glyph,
-            title: title.into(),
-            title_style: "",
-            right: Vec::new(),
-            hit,
-        }
-    }
-
-    /// Replace the one-column left gutter (blank by default).
-    fn gutter(mut self, gutter: Seg) -> Row {
-        self.gutter = gutter;
-        self
-    }
-
-    fn style(mut self, style: &'static str) -> Row {
-        self.title_style = style;
-        self
-    }
-
-    fn right(mut self, text: impl Into<String>) -> Row {
-        self.right = vec![styled(text, DIM)];
-        self
-    }
-}
-
-/// Compose a Row into a full-width line plus its hit.
-fn row_line(row: Row, inner: usize) -> Line {
-    let left = vec![
-        row.gutter,
-        styled(row.glyph.0, row.glyph.1),
-        seg(" "),
-        styled(row.title, row.title_style),
-    ];
-    (compose_lr(left, row.right, inner), row.hit)
-}
-
-fn section_header(label: &str, count: Option<usize>, inner: usize) -> String {
-    let mut label_full = label.to_string();
-    if let Some(count) = count {
-        label_full.push_str(&format!(" ({count})"));
-    }
-    compose(vec![seg(" "), styled(label_full, BOLD)], inner)
-}
-
-/// What a status adds to an entry's label, e.g. "permission?". `live` is the
-/// pane's live attention when it is what `status` reflects; its detail then
+/// What a status adds to an entry, e.g. "permission?". `live` is the pane's
+/// live attention when it is what `status` reflects; its detail then
 /// refines the hint. Progress is only ever shown for a working status.
 fn attention_hint(status: &AttentionStatus, live: Option<&PaneAttention>) -> String {
     let detail = live.map(|attention| &attention.detail);
@@ -907,49 +314,617 @@ fn attention_hint(status: &AttentionStatus, live: Option<&PaneAttention>) -> Str
     }
 }
 
-fn counts_segments(c: &AttentionCounts) -> Vec<Seg> {
-    let mut parts: Vec<Seg> = Vec::new();
-    if c.needs_you > 0 {
-        parts.push(styled(format!("◉ {} need", c.needs_you), C_NEEDS));
+// ------------------------------------------------------------------ entry
+
+pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
+    rail.hits.clear();
+    rail.animation = Default::default();
+    rail.sessions_area = (0, 0);
+    rail.agents_area = (0, 0);
+    if rows == 0 || cols == 0 {
+        return String::new();
     }
-    if c.failed > 0 {
-        parts.push(styled(format!("✗ {} fail", c.failed), C_FAILED));
+    if rail.permission_denied {
+        return render_permission_denied(&rail.palette, rows, cols);
     }
-    if c.working > 0 {
-        parts.push(styled(format!("▸ {} run", c.working), C_WORK));
+    if cols < NARROW_COLS {
+        return render_strip(rail, rows, cols);
     }
-    if c.done > 0 {
-        parts.push(styled(format!("✓ {} done", c.done), C_DONE));
+    if rows < MIN_FULL_ROWS {
+        return render_compact(rail, rows, cols);
     }
-    if c.new_output > 0 {
-        parts.push(styled(format!("✚ {}", c.new_output), C_NEW_OUT));
-    }
-    if parts.is_empty() {
-        return vec![styled("all quiet", DIM)];
-    }
-    let mut out: Vec<Seg> = Vec::new();
-    for (i, part) in parts.into_iter().enumerate() {
-        if i > 0 {
-            out.push(styled(" · ", ""));
-        }
-        out.push(part);
-    }
-    out
+    render_full(rail, rows, cols)
 }
 
-fn session_counts_right(c: &AttentionCounts) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if c.needs_you > 0 {
-        parts.push(format!("{} need", c.needs_you));
+// ----------------------------------------------------------------- agents
+
+/// Column layout shared by all agent rows of a frame.
+struct AgentLayout {
+    name_col: usize,
+    identity_counts: BTreeMap<(String, String, String), usize>,
+}
+
+impl AgentLayout {
+    fn new(entries: &[Entry], width: usize) -> AgentLayout {
+        let cap = (width * 2 / 5).clamp(4, 14);
+        let widest = entries
+            .iter()
+            .map(|e| graphemes::display_width(&display_text(&entry_identity(e))))
+            .max()
+            .unwrap_or(0);
+        let mut identity_counts = BTreeMap::new();
+        for entry in entries {
+            *identity_counts.entry(identity_key(entry)).or_insert(0) += 1;
+        }
+        AgentLayout {
+            name_col: widest.min(cap),
+            identity_counts,
+        }
     }
-    if c.failed > 0 {
-        parts.push(format!("{} fail", c.failed));
+
+    fn is_duplicate(&self, entry: &Entry) -> bool {
+        self.identity_counts
+            .get(&identity_key(entry))
+            .is_some_and(|count| *count > 1)
     }
-    if c.working > 0 {
-        parts.push(format!("{} run", c.working));
+}
+
+fn identity_key(entry: &Entry) -> (String, String, String) {
+    (
+        entry_identity(entry),
+        entry.session.clone(),
+        entry.tab_name.clone(),
+    )
+}
+
+/// Text fitted to exactly `width` columns: truncated with an ellipsis or
+/// padded with spaces.
+fn fit(text: &str, width: usize) -> String {
+    let cut = graphemes::truncate_end(text, width, "…");
+    let pad = width.saturating_sub(graphemes::display_width(&cut));
+    format!("{cut}{}", " ".repeat(pad))
+}
+
+/// Where an entry lives, longest form first: the tab for the current
+/// session, the session (then its tab) for others.
+fn location_options(entry: &Entry, current_session: &str, pane: Option<String>) -> Vec<String> {
+    let tab = tab_context(&display_text(&entry.tab_name));
+    let session = display_text(&entry.session);
+    let mut options = Vec::new();
+    if entry.session == current_session {
+        options.push(tab.unwrap_or_default());
+    } else {
+        if let Some(tab) = tab {
+            options.push(format!("{session} · {tab}"));
+        }
+        options.push(session);
     }
-    if c.done > 0 {
-        parts.push(format!("{} done", c.done));
+    if let Some(pane) = pane {
+        options = options
+            .into_iter()
+            .map(|o| if o.is_empty() { pane.clone() } else { format!("{o} {pane}") })
+            .collect();
     }
-    parts.join(" · ")
+    options
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_entry(
+    entry: &Entry,
+    layout: &AgentLayout,
+    palette: &Palette,
+    current_session: &str,
+    band: Option<&str>,
+    frame: usize,
+    now_ms: u64,
+    width: usize,
+) -> PanelEntry {
+    let kind = AppKind::of(entry.app.as_deref());
+    let app_color = palette.app(kind);
+    let name_color = if kind == AppKind::Pane {
+        palette.text.as_str()
+    } else {
+        app_color
+    };
+    let name = fit(&display_text(&entry_identity(entry)), layout.name_col);
+    let age = age_label(entry.since_ms, now_ms);
+
+    let mut right = vec![gap(1)];
+    if !age.is_empty() {
+        right.push(sp(age.clone(), &palette.muted));
+        right.push(gap(1));
+    }
+    right.push(sp(
+        status_glyph(entry.status, frame),
+        palette.status(entry.status),
+    ));
+
+    let fixed = 3 + layout.name_col + 1 + spans_width(&right);
+    let room = width.saturating_sub(fixed);
+    let pane = layout
+        .is_duplicate(entry)
+        .then(|| pane_tag(entry.pane_id));
+    let options = location_options(entry, current_session, pane);
+    let location = options
+        .iter()
+        .find(|o| graphemes::display_width(o) <= room)
+        .or(options.last())
+        .cloned()
+        .unwrap_or_default();
+
+    let name_span = Span {
+        bold: entry.focused,
+        ..sp(name, name_color)
+    };
+    let left = vec![
+        gap(1),
+        sp(kind.icon(), app_color),
+        gap(1),
+        name_span,
+        gap(1),
+        sp(location, &palette.muted),
+    ];
+    let hit = Some(Hit::Item {
+        session: entry.session.clone(),
+        pane_id: entry.pane_id,
+    });
+    let mut rows = vec![Row {
+        text: paint(&left, &right, width, band),
+        bg: band.map(str::to_string),
+        hit: hit.clone(),
+    }];
+    let message = entry_message(entry);
+    if !message.is_empty() {
+        rows.push(Row {
+            text: paint(&[gap(3), sp(message, &palette.muted)], &[], width, band),
+            bg: band.map(str::to_string),
+            hit,
+        });
+    }
+    PanelEntry {
+        rows,
+        spins: entry.status == AttentionStatus::Working,
+        label_change: next_label_change(entry.since_ms, now_ms),
+    }
+}
+
+fn agent_entries(rail: &mut Rail, width: usize) -> Vec<PanelEntry> {
+    let cursor = rail.resolve_cursor();
+    let palette = &rail.palette;
+    let frame = rail.spinner_frame();
+    let entries = rail.entries();
+    let layout = AgentLayout::new(entries, width);
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let band = if cursor == Some(index) {
+                Some(palette.cursor.as_str())
+            } else if entry.focused {
+                palette.band.as_deref()
+            } else {
+                None
+            };
+            agent_entry(
+                entry,
+                &layout,
+                palette,
+                &rail.current_session,
+                band,
+                frame,
+                rail.now_ms,
+                width,
+            )
+        })
+        .collect()
+}
+
+fn note_animation(rail: &mut Rail, entry: &PanelEntry) {
+    rail.animation.spinner |= entry.spins;
+    if let Some(at) = entry.label_change {
+        let next = &mut rail.animation.next_label_change;
+        *next = Some(next.map_or(at, |n| n.min(at)));
+    }
+}
+
+// --------------------------------------------------------------- sessions
+
+fn session_row(session: &SessionRow, palette: &Palette, width: usize) -> Row {
+    let (glyph, color) = match session.attention {
+        Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
+        None => (UNKNOWN_GLYPH, palette.muted.as_str()),
+    };
+    let name = Span {
+        bold: session.current,
+        ..sp(display_text(&session.name), &palette.text)
+    };
+    let left = vec![gap(1), sp(glyph, color), gap(1), name];
+    let mut right = Vec::new();
+    if let Some((_, counts)) = session.attention {
+        let active = counts.needs_you + counts.failed + counts.done + counts.working;
+        if active > 0 {
+            right.push(gap(1));
+            right.push(sp(
+                format!("◆{active}"),
+                palette.status(counts.highest_counted()),
+            ));
+        }
+    }
+    let bg = if session.current {
+        palette.band.clone()
+    } else {
+        None
+    };
+    Row {
+        text: paint(&left, &right, width, bg.as_deref()),
+        bg,
+        hit: (!session.current).then(|| Hit::Session {
+            name: session.name.clone(),
+        }),
+    }
+}
+
+fn session_section_rows(rail: &Rail, width: usize) -> Vec<Row> {
+    let palette = &rail.palette;
+    let mut rows: Vec<Row> = rail
+        .session_rows()
+        .iter()
+        .map(|s| session_row(s, palette, width))
+        .collect();
+    if rows.is_empty() {
+        rows.push(Row::plain(paint(
+            &[gap(3), dim("waiting for sessions")],
+            &[],
+            width,
+            None,
+        )));
+    }
+    if !rail.resurrectable.is_empty() {
+        rows.push(Row::plain(paint(
+            &[gap(1), sp("exited", &palette.muted)],
+            &[],
+            width,
+            None,
+        )));
+        for name in &rail.resurrectable {
+            rows.push(Row {
+                text: paint(
+                    &[
+                        gap(1),
+                        sp("↺", &palette.muted),
+                        gap(1),
+                        sp(display_text(name), &palette.muted),
+                    ],
+                    &[],
+                    width,
+                    None,
+                ),
+                bg: None,
+                hit: Some(Hit::Session { name: name.clone() }),
+            });
+        }
+    }
+    rows
+}
+
+// ------------------------------------------------------------ full layout
+
+/// Thumb position and length of a scrollbar over `visible` of `total` rows
+/// starting at `offset`, or `None` when everything fits.
+fn scrollbar(total: usize, visible: usize, offset: usize) -> Option<(usize, usize)> {
+    if visible == 0 || total <= visible {
+        return None;
+    }
+    let len = (visible * visible / total).max(1);
+    let max_offset = total - visible;
+    let top = (offset.min(max_offset) * (visible - len) + max_offset / 2) / max_offset;
+    Some((top, len))
+}
+
+fn bar_cell(bar: Option<(usize, usize)>, row: usize, bg: Option<&str>, palette: &Palette) -> String {
+    let (glyph, fg) = match bar {
+        None => (" ", ""),
+        Some((top, len)) if row >= top && row < top + len => ("▕", palette.muted.as_str()),
+        Some(_) => ("▕", palette.rule.as_str()),
+    };
+    format!("{}{glyph}{RESET}", sgr(bg, fg, false, false))
+}
+
+fn header(title: &str, count: Option<usize>, palette: &Palette, width: usize) -> String {
+    let left = [gap(1), bold(title, &palette.muted)];
+    let right: Vec<Span> = count
+        .map(|n| vec![gap(1), sp(n.to_string(), &palette.muted), gap(1)])
+        .unwrap_or_default();
+    paint(&left, &right, width, None)
+}
+
+/// Smallest offset at which the tail of the list fits at full height. The
+/// last entry always stays reachable, collapsed to one row if necessary.
+fn max_entry_scroll(entries: &[PanelEntry], content_height: usize) -> usize {
+    let mut remaining: usize = entries.iter().map(|entry| entry.rows.len()).sum();
+    let mut scroll = 0;
+    while remaining > content_height && scroll + 1 < entries.len() {
+        remaining -= entries[scroll].rows.len();
+        scroll += 1;
+    }
+    scroll
+}
+
+fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
+    let palette = rail.palette.clone();
+    let width = cols - 1; // the last column holds the scrollbar
+    let footer = rows >= FOOTER_MIN_ROWS;
+    let body = rows - usize::from(footer);
+
+    let session_rows = session_section_rows(rail, width);
+    let mut agents = agent_entries(rail, width);
+    let known_agents = rail.entries().iter().filter(|e| e.is_agent).count();
+    let cursor = rail.resolve_cursor();
+    if agents.is_empty() {
+        agents.push(PanelEntry {
+            rows: vec![Row::plain(paint(
+                &[gap(3), dim("no agents reporting")],
+                &[],
+                width,
+                None,
+            ))],
+            spins: false,
+            label_change: None,
+        });
+    }
+
+    // Sessions take what they need up to 40% of the body; agents get the
+    // rest, and always at least a header and two rows.
+    let sessions_h = (1 + session_rows.len())
+        .min((body * 2 / 5).max(2))
+        .min(body - 4)
+        .max(2);
+    let agents_h = body - sessions_h - 1;
+
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    let mut hits = Vec::new();
+
+    // Sessions.
+    lines.push(header("Sessions", None, &palette, cols));
+    let content = sessions_h - 1;
+    rail.sessions_max_scroll = session_rows.len().saturating_sub(content);
+    rail.sessions_scroll = rail.sessions_scroll.min(rail.sessions_max_scroll);
+    let bar = scrollbar(session_rows.len(), content, rail.sessions_scroll);
+    for i in 0..content {
+        let y = lines.len();
+        match session_rows.get(rail.sessions_scroll + i) {
+            Some(row) => {
+                if let Some(hit) = &row.hit {
+                    hits.push((y, 0, cols, hit.clone()));
+                }
+                lines.push(format!(
+                    "{}{}",
+                    row.text,
+                    bar_cell(bar, i, row.bg.as_deref(), &palette)
+                ));
+            }
+            None => lines.push(format!(
+                "{}{}",
+                paint(&[], &[], width, None),
+                bar_cell(bar, i, None, &palette)
+            )),
+        }
+    }
+    rail.sessions_area = (0, sessions_h);
+
+    lines.push(paint(&[sp("─".repeat(cols), &palette.rule)], &[], cols, None));
+
+    // Agents.
+    let agents_top = lines.len();
+    lines.push(header("Agents", Some(known_agents), &palette, cols));
+    let content = agents_h - 1;
+    if let Some(index) = cursor {
+        if std::mem::take(&mut rail.reveal_selection) {
+            let entry_rows: Vec<usize> = agents.iter().map(|e| e.rows.len()).collect();
+            rail.agents_scroll = reveal_scroll(rail.agents_scroll, index, &entry_rows, content);
+        }
+    }
+    rail.agents_max_scroll = max_entry_scroll(&agents, content);
+    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
+    let total: usize = agents.iter().map(|e| e.rows.len()).sum();
+    let offset: usize = agents[..rail.agents_scroll]
+        .iter()
+        .map(|e| e.rows.len())
+        .sum();
+    let bar = scrollbar(total, content, offset);
+    let mut used = 0;
+    for entry in agents.iter().skip(rail.agents_scroll) {
+        let remaining = content - used;
+        if remaining == 0 {
+            break;
+        }
+        let shown: &[Row] = if entry.rows.len() <= remaining {
+            &entry.rows
+        } else {
+            &entry.rows[..1]
+        };
+        note_animation(rail, entry);
+        for row in shown {
+            let y = lines.len();
+            if let Some(hit) = &row.hit {
+                hits.push((y, 0, cols, hit.clone()));
+            }
+            lines.push(format!(
+                "{}{}",
+                row.text,
+                bar_cell(bar, used, row.bg.as_deref(), &palette)
+            ));
+            used += 1;
+        }
+    }
+    while used < content {
+        lines.push(format!(
+            "{}{}",
+            paint(&[], &[], width, None),
+            bar_cell(bar, used, None, &palette)
+        ));
+        used += 1;
+    }
+    rail.agents_area = (agents_top, agents_top + agents_h);
+
+    if footer {
+        let hint = if rail.selectable {
+            "↵ jump · j/k move"
+        } else {
+            "click to jump · scroll"
+        };
+        lines.push(paint(&[gap(1), sp(hint, &palette.muted)], &[], cols, None));
+    }
+
+    rail.hits = hits;
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------- small layouts
+
+/// One row per agent with no sections, for panes too short for the full
+/// layout.
+fn render_compact(rail: &mut Rail, rows: usize, cols: usize) -> String {
+    let agents = agent_entries(rail, cols);
+    rail.scroll_target = crate::model::ScrollTarget::Agents;
+    rail.agents_area = (0, rows);
+    rail.agents_max_scroll = agents.len().saturating_sub(rows);
+    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
+
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    if agents.is_empty() {
+        lines.push(paint(&[gap(1), dim("no agents")], &[], cols, None));
+    }
+    let skip = rail.agents_scroll;
+    for entry in agents.iter().skip(skip).take(rows) {
+        note_animation(rail, entry);
+        let row = &entry.rows[0];
+        if let Some(hit) = &row.hit {
+            rail.hits.push((lines.len(), 0, cols, hit.clone()));
+        }
+        lines.push(row.text.clone());
+    }
+    while lines.len() < rows {
+        lines.push(" ".repeat(cols));
+    }
+    lines.join("\n")
+}
+
+/// A strip of glyphs for very narrow panes: a numbered status glyph per
+/// session, a rule, then an app icon and status glyph per agent.
+fn render_strip(rail: &mut Rail, rows: usize, cols: usize) -> String {
+    let palette = rail.palette.clone();
+    let frame = rail.spinner_frame();
+    let sessions = rail.session_rows();
+    let session_h = if rows >= 3 {
+        sessions.len().min((rows / 3).max(1))
+    } else {
+        0
+    };
+    let rule = usize::from(session_h > 0);
+    let agents_h = rows - session_h - rule;
+
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    let mut hits = Vec::new();
+    for (index, session) in sessions.iter().take(session_h).enumerate() {
+        let (glyph, color) = match session.attention {
+            Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
+            None => (UNKNOWN_GLYPH, palette.muted.as_str()),
+        };
+        let bg = if session.current {
+            palette.band.clone()
+        } else {
+            None
+        };
+        if !session.current {
+            hits.push((
+                lines.len(),
+                0,
+                cols,
+                Hit::Session {
+                    name: session.name.clone(),
+                },
+            ));
+        }
+        lines.push(paint(
+            &[sp(format!("{:>2}", index + 1), &palette.muted), sp(glyph, color)],
+            &[],
+            cols,
+            bg.as_deref(),
+        ));
+    }
+    rail.sessions_area = (0, session_h);
+    if rule > 0 {
+        lines.push(paint(&[sp("─".repeat(cols), &palette.rule)], &[], cols, None));
+    }
+
+    let agents_top = lines.len();
+    let count = rail.entries().len();
+    rail.agents_area = (agents_top, rows);
+    rail.agents_max_scroll = count.saturating_sub(agents_h);
+    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
+    let mut spins = false;
+    for entry in rail.entries().iter().skip(rail.agents_scroll).take(agents_h) {
+        let kind = AppKind::of(entry.app.as_deref());
+        spins |= entry.status == AttentionStatus::Working;
+        hits.push((
+            lines.len(),
+            0,
+            cols,
+            Hit::Item {
+                session: entry.session.clone(),
+                pane_id: entry.pane_id,
+            },
+        ));
+        lines.push(paint(
+            &[
+                gap(1),
+                sp(kind.icon(), palette.app(kind)),
+                sp(
+                    status_glyph(entry.status, frame),
+                    palette.status(entry.status),
+                ),
+            ],
+            &[],
+            cols,
+            None,
+        ));
+    }
+    rail.animation.spinner = spins;
+    while lines.len() < rows {
+        lines.push(" ".repeat(cols));
+    }
+    rail.hits = hits;
+    lines.join("\n")
+}
+
+/// Without its permissions the rail receives no state, so it explains how
+/// to recover instead of rendering an empty-looking list.
+fn render_permission_denied(palette: &Palette, rows: usize, cols: usize) -> String {
+    let message = "permissions denied — focus this pane and reload the plugin to grant them";
+    let room = cols.saturating_sub(2).max(1);
+    let mut wrapped: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in message.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if graphemes::display_width(&candidate) > room && !current.is_empty() {
+            wrapped.push(std::mem::replace(&mut current, word.to_string()));
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        wrapped.push(current);
+    }
+    (0..rows)
+        .map(|i| match i.checked_sub(1).and_then(|n| wrapped.get(n)) {
+            Some(text) => paint(&[gap(1), sp(text.clone(), &palette.needs)], &[], cols, None),
+            None => " ".repeat(cols),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
