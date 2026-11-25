@@ -35,7 +35,9 @@ use crate::status::*;
 
 /// Rows rendered before the body (top border, counts, spacer). Mouse events
 /// are pane-content-relative, so hit rows must account for these.
-const BODY_OFFSET: usize = 3;
+pub const BODY_OFFSET: usize = 3;
+/// Reverse video marks the keyboard cursor; it follows the terminal theme.
+const CURSOR_ROW_STYLE: &str = "\u{1b}[7m";
 const SELECTED_ROW_STYLE: &str = "\u{1b}[48;2;38;38;44m";
 
 /// One styled piece of a line. `text` is plain; `style` is prepended and
@@ -159,6 +161,10 @@ fn tab_context(name: &str) -> Option<String> {
 pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
     rail.hits.clear();
 
+    if rail.permission_denied {
+        return render_permission_denied(rows, cols);
+    }
+
     if rows < 9 || cols < 12 {
         return String::new();
     }
@@ -218,7 +224,7 @@ pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
     }
 
     // ---- AGENTS (bottom panel) ----
-    let entries = rail.sidebar_entries();
+    let (entries, cursor) = rail.entries_for_render();
     let known_agents = entries.iter().filter(|e| e.is_agent).count();
     let mut identity_counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for entry in &entries {
@@ -291,10 +297,29 @@ pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
         });
     }
 
+    if let Some(index) = cursor {
+        if let Some(entry) = agent_entries.get_mut(index) {
+            for (line, _) in &mut entry.rows {
+                *line = cursor_row(line);
+            }
+        }
+    }
+
     // Keep the same top/bottom balance as the reference sidebars. The agents
     // panel gets the lower 45%; the divider is part of the fixed body.
     let body_rows = rows.saturating_sub(BODY_OFFSET + 1); // top chrome + footer
     let (sessions_height, divider_rows, agents_height) = panel_heights(body_rows);
+    if let Some(index) = cursor {
+        if std::mem::take(&mut rail.reveal_selection) {
+            let entry_rows: Vec<usize> = agent_entries.iter().map(|e| e.rows.len()).collect();
+            rail.agents_scroll = crate::model::reveal_scroll(
+                rail.agents_scroll,
+                index,
+                &entry_rows,
+                agents_height.saturating_sub(1), // minus the panel header
+            );
+        }
+    }
     let agents_top = BODY_OFFSET + sessions_height + divider_rows;
     rail.agents_panel_start = agents_top;
 
@@ -430,6 +455,61 @@ fn selected_row(line: &str) -> String {
     }
     out.push_str(&line[start..]);
     out.push_str(RESET);
+    out
+}
+
+/// Mark the keyboard cursor row, keeping the mark through the
+/// segment-level resets emitted by `compose`.
+fn cursor_row(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    out.push_str(CURSOR_ROW_STYLE);
+    out.push_str(&line.replace(RESET, &format!("{RESET}{CURSOR_ROW_STYLE}")));
+    out.push_str(RESET);
+    out
+}
+
+/// Without its permissions the rail receives no state, so it explains how
+/// to recover instead of rendering an empty-looking list.
+fn render_permission_denied(rows: usize, cols: usize) -> String {
+    if rows == 0 || cols < 6 {
+        return String::new();
+    }
+    let inner = cols - 2;
+    let message = "permissions denied — focus this pane and reload the plugin to grant them";
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in message.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if graphemes::display_width(&candidate) + 1 > inner && !current.is_empty() {
+            lines.push(std::mem::replace(&mut current, word.to_string()));
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    let mut out = boxed_top(cols, "zellij");
+    let body_rows = rows.saturating_sub(2);
+    for i in 0..body_rows {
+        out.push('\n');
+        let text = match i.checked_sub(1).and_then(|n| lines.get(n)) {
+            Some(text) => compose(vec![seg(" "), styled(text.clone(), C_FAILED)], inner),
+            None => " ".repeat(inner),
+        };
+        out.push('│');
+        out.push_str(&text);
+        out.push('│');
+    }
+    if rows >= 2 {
+        out.push('\n');
+        out.push_str(&boxed_bottom(cols, "permissions denied"));
+    }
     out
 }
 

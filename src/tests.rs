@@ -14,7 +14,8 @@
 
 use zellij_tile::prelude::*;
 
-use crate::model::{Entry, Hit, Rail};
+use crate::host::HostAction;
+use crate::model::{most_urgent, reveal_scroll, Entry, Hit, Rail, RailCommand};
 use crate::render;
 
 // ---------------------------------------------------------------- fixtures
@@ -660,4 +661,426 @@ fn remembered_blocked_subagent_wins_over_working_root() {
         AttentionStatus::NeedsYou,
         "a remembered blocked record outranks live working"
     );
+}
+
+// ------------------------------------------------- navigation and commands
+
+fn agent(status: AttentionStatus, app: &str) -> PaneAttention {
+    attention(status, Some(AttentionSource::ProgramStatus), Some(app), "")
+}
+
+fn in_session(session: &str, (_, mut it): (String, AttentionItem)) -> (String, AttentionItem) {
+    it.tab_id = 1;
+    (session.to_string(), it)
+}
+
+fn entry_ids(rail: &Rail) -> Vec<(String, PaneId)> {
+    rail.sidebar_entries()
+        .into_iter()
+        .map(|e| (e.session, e.pane_id))
+        .collect()
+}
+
+/// Two tabs; the rail instance (plugin pane 42) lives in tab `own_tab`.
+fn rail_in_tab(own_tab: usize, active_tab: usize) -> Rail {
+    let mut rail = rail_with(vec![item(
+        1,
+        "Tab #1",
+        "t1",
+        agent(AttentionStatus::Done, "pi"),
+    )]);
+    rail.own_plugin_id = Some(42);
+    rail.set_tabs(
+        (0..2)
+            .map(|position| TabInfo {
+                position,
+                tab_id: position + 1,
+                name: format!("Tab #{}", position + 1),
+                active: position == active_tab,
+                ..TabInfo::default()
+            })
+            .collect(),
+    );
+    let rail_pane = PaneInfo {
+        id: 42,
+        is_plugin: true,
+        ..PaneInfo::default()
+    };
+    rail.set_panes(PaneManifest {
+        panes: [(own_tab, vec![rail_pane]), (1 - own_tab, vec![])]
+            .into_iter()
+            .collect(),
+    });
+    rail
+}
+
+/// Clicking a plugin pane in the current session focuses it as a plugin
+/// pane; a foreign-session entry goes through the session-aware focus.
+#[test]
+fn activation_focuses_plugin_and_foreign_panes() {
+    let mut plugin_item = item(9, "Tab #1", "plug", agent(AttentionStatus::Done, "pi"));
+    plugin_item.1.pane_id = PaneId::Plugin(9);
+    let mut rail = rail_with(vec![plugin_item]);
+    let out = render::render(&mut rail, 39, 30);
+    let row = rendered_lines(&out)
+        .iter()
+        .position(|l| strip_ansi(l).contains("pi"))
+        .unwrap();
+    assert!(rail.handle_mouse(Mouse::LeftClick(row as isize, 5)));
+    assert_eq!(
+        rail.pending,
+        vec![
+            HostAction::MarkSeen {
+                session: "main".to_string(),
+                pane_id: PaneId::Plugin(9)
+            },
+            HostAction::FocusPlugin(9),
+        ]
+    );
+
+    let mut rail = rail_with(vec![in_session(
+        "other",
+        item(3, "Tab #1", "t", agent(AttentionStatus::Done, "pi")),
+    )]);
+    assert!(rail.run_command(RailCommand::JumpUrgent));
+    assert_eq!(
+        rail.pending.last(),
+        Some(&HostAction::FocusSessionPane {
+            session: "other".to_string(),
+            pane_id: PaneId::Terminal(3)
+        })
+    );
+}
+
+/// A keybind pipe reaches the rail in every tab; only the instance in the
+/// active tab may act on it.
+#[test]
+fn only_the_active_tab_instance_handles_pipes() {
+    assert!(rail_in_tab(1, 1).owns_shared_commands());
+    assert!(!rail_in_tab(0, 1).owns_shared_commands());
+
+    let mut unknown = rail_in_tab(1, 1);
+    unknown.own_plugin_id = None;
+    assert!(
+        !unknown.owns_shared_commands(),
+        "unlocated instance stays quiet"
+    );
+
+    let mut inactive = rail_in_tab(0, 1);
+    assert!(!inactive.handle_pipe("jump-urgent"));
+    assert!(inactive.pending.is_empty());
+
+    let mut active = rail_in_tab(1, 1);
+    assert!(!active.handle_pipe("unrelated"));
+    assert!(active.handle_pipe("jump-urgent"));
+    assert_eq!(active.pending.last(), Some(&HostAction::FocusTerminal(1)));
+}
+
+/// Jump-urgent prefers needs-you, then failed, then done, across sessions,
+/// and moves the cursor to the entry it opened.
+#[test]
+fn jump_urgent_picks_highest_attention() {
+    let mut rail = rail_with(vec![
+        item(1, "Tab #1", "t1", agent(AttentionStatus::Done, "a")),
+        in_session(
+            "other",
+            item(2, "Tab #1", "t2", agent(AttentionStatus::Failed, "b")),
+        ),
+        item(3, "Tab #1", "t3", agent(AttentionStatus::Working, "c")),
+    ]);
+    let entries = rail.sidebar_entries();
+    assert_eq!(
+        entries[most_urgent(&entries).unwrap()].pane_id,
+        PaneId::Terminal(2)
+    );
+    rail.run_command(RailCommand::JumpUrgent);
+    assert_eq!(
+        rail.selected,
+        Some(("other".to_string(), PaneId::Terminal(2)))
+    );
+    assert_eq!(
+        rail.pending[0],
+        HostAction::MarkSeen {
+            session: "other".to_string(),
+            pane_id: PaneId::Terminal(2)
+        }
+    );
+
+    let quiet = rail_with(vec![item(
+        1,
+        "Tab #1",
+        "t1",
+        agent(AttentionStatus::Working, "a"),
+    )]);
+    assert_eq!(most_urgent(&quiet.sidebar_entries()), None);
+}
+
+/// The cursor moves within bounds, follows its entry through re-sorting,
+/// and lands on a neighbour when its entry disappears.
+#[test]
+fn cursor_follows_entry_identity() {
+    let snapshot = |statuses: &[(u32, AttentionStatus)]| {
+        global(
+            statuses
+                .iter()
+                .map(|(pane, status)| item(*pane, "Tab #1", "t", agent(status.clone(), "pi")))
+                .collect(),
+        )
+    };
+    let mut rail = Rail::default();
+    rail.set_global_attention(snapshot(&[
+        (1, AttentionStatus::Working),
+        (2, AttentionStatus::Working),
+        (3, AttentionStatus::Working),
+    ]));
+
+    assert!(
+        !rail.run_command(RailCommand::Open),
+        "open with no cursor is a no-op"
+    );
+    rail.run_command(RailCommand::Prev);
+    assert_eq!(
+        rail.selected,
+        Some(("main".to_string(), PaneId::Terminal(3)))
+    );
+    rail.run_command(RailCommand::Next);
+    assert_eq!(rail.selected_index, 2, "next clamps at the end");
+    rail.run_command(RailCommand::Prev);
+    rail.run_command(RailCommand::Prev);
+    rail.run_command(RailCommand::Prev);
+    assert_eq!(
+        rail.selected,
+        Some(("main".to_string(), PaneId::Terminal(1)))
+    );
+    rail.run_command(RailCommand::Next);
+    assert_eq!(
+        rail.selected,
+        Some(("main".to_string(), PaneId::Terminal(2)))
+    );
+
+    // Pane 2 becomes urgent and sorts first: the cursor stays on it.
+    rail.set_global_attention(snapshot(&[
+        (1, AttentionStatus::Working),
+        (2, AttentionStatus::NeedsYou),
+        (3, AttentionStatus::Working),
+    ]));
+    let (_, cursor) = rail.entries_for_render();
+    assert_eq!(cursor, Some(0));
+    assert_eq!(
+        rail.selected,
+        Some(("main".to_string(), PaneId::Terminal(2)))
+    );
+    rail.run_command(RailCommand::Open);
+    assert_eq!(rail.pending.last(), Some(&HostAction::FocusTerminal(2)));
+
+    // Pane 2 closes: the cursor takes the entry now at its index.
+    rail.set_global_attention(snapshot(&[
+        (1, AttentionStatus::Working),
+        (3, AttentionStatus::Working),
+    ]));
+    let (_, cursor) = rail.entries_for_render();
+    assert_eq!(cursor, Some(0));
+    assert_eq!(
+        rail.selected,
+        Some(("main".to_string(), PaneId::Terminal(1)))
+    );
+
+    rail.set_global_attention(snapshot(&[]));
+    let (_, cursor) = rail.entries_for_render();
+    assert_eq!(cursor, None);
+    assert_eq!(rail.selected, None);
+}
+
+#[test]
+fn keys_and_pipe_names_map_to_commands() {
+    let key = |bare| KeyWithModifier::new(bare);
+    assert_eq!(
+        RailCommand::from_key(&key(BareKey::Char('j'))),
+        Some(RailCommand::Next)
+    );
+    assert_eq!(
+        RailCommand::from_key(&key(BareKey::Down)),
+        Some(RailCommand::Next)
+    );
+    assert_eq!(
+        RailCommand::from_key(&key(BareKey::Char('k'))),
+        Some(RailCommand::Prev)
+    );
+    assert_eq!(
+        RailCommand::from_key(&key(BareKey::Up)),
+        Some(RailCommand::Prev)
+    );
+    assert_eq!(
+        RailCommand::from_key(&key(BareKey::Enter)),
+        Some(RailCommand::Open)
+    );
+    assert_eq!(RailCommand::from_key(&key(BareKey::Char('x'))), None);
+    assert_eq!(
+        RailCommand::from_key(&key(BareKey::Char('j')).with_ctrl_modifier()),
+        None
+    );
+    assert_eq!(
+        RailCommand::from_pipe_name("jump-urgent"),
+        Some(RailCommand::JumpUrgent)
+    );
+    assert_eq!(
+        RailCommand::from_pipe_name("rail-next"),
+        Some(RailCommand::Next)
+    );
+    assert_eq!(
+        RailCommand::from_pipe_name("rail-prev"),
+        Some(RailCommand::Prev)
+    );
+    assert_eq!(
+        RailCommand::from_pipe_name("rail-open"),
+        Some(RailCommand::Open)
+    );
+    assert_eq!(RailCommand::from_pipe_name("rail"), None);
+}
+
+/// Equal-status rows sort deterministically by session, tab and pane, no
+/// matter the order the snapshot lists them in.
+#[test]
+fn equal_rows_sort_deterministically() {
+    let rows = |order: &[u32]| {
+        let items = order
+            .iter()
+            .map(|pane| {
+                let session = if *pane % 2 == 0 { "b" } else { "a" };
+                let mut it = in_session(
+                    session,
+                    item(*pane, "Tab #1", "t", agent(AttentionStatus::Working, "pi")),
+                );
+                it.1.tab_id = (*pane as usize) % 3;
+                it
+            })
+            .collect();
+        entry_ids(&rail_with(items))
+    };
+    let forward = rows(&[1, 2, 3, 4, 5, 6]);
+    assert_eq!(forward, rows(&[6, 5, 4, 3, 2, 1]));
+    assert_eq!(forward, rows(&[3, 1, 6, 2, 5, 4]));
+    let expected: Vec<(String, PaneId)> =
+        [("a", 3), ("a", 1), ("a", 5), ("b", 6), ("b", 4), ("b", 2)]
+            .into_iter()
+            .map(|(s, p)| (s.to_string(), PaneId::Terminal(p)))
+            .collect();
+    assert_eq!(forward, expected, "session, then tab id, then pane id");
+}
+
+/// While the pointer moves over the agents panel, a status change does not
+/// reorder rendered rows, so a click lands on the entry that was drawn
+/// there. The freeze lifts once the pointer is still for the timer period.
+#[test]
+fn hovering_agents_panel_freezes_row_order() {
+    let snapshot = |second: AttentionStatus| {
+        global(vec![
+            item(1, "Tab #1", "t1", agent(AttentionStatus::Working, "alpha")),
+            item(2, "Tab #1", "t2", agent(second, "beta")),
+        ])
+    };
+    let mut rail = Rail::default();
+    rail.set_global_attention(snapshot(AttentionStatus::Working));
+    let out = render::render(&mut rail, 39, 30);
+    let alpha_row = rendered_lines(&out)
+        .iter()
+        .position(|l| strip_ansi(l).contains("alpha"))
+        .unwrap();
+
+    rail.handle_mouse(Mouse::Hover(alpha_row as isize, 5));
+    assert!(rail.hover_frozen);
+    assert_eq!(rail.pending, vec![HostAction::ArmTimer(1500)]);
+    rail.pending.clear();
+
+    // beta now needs you and would sort first, but alpha keeps its row.
+    rail.set_global_attention(snapshot(AttentionStatus::NeedsYou));
+    render::render(&mut rail, 39, 30);
+    rail.handle_mouse(Mouse::LeftClick(alpha_row as isize, 5));
+    assert_eq!(rail.pending.last(), Some(&HostAction::FocusTerminal(1)));
+
+    // More motion re-arms once; stillness then lifts the freeze.
+    rail.pending.clear();
+    rail.handle_mouse(Mouse::Hover(alpha_row as isize, 6));
+    assert!(!rail.on_timer(), "moved since arming: stay frozen");
+    assert_eq!(rail.pending, vec![HostAction::ArmTimer(1500)]);
+    assert!(rail.on_timer(), "pointer still: unfreeze and redraw");
+    assert!(!rail.hover_frozen);
+    assert_eq!(
+        entry_ids(&rail)[0].1,
+        PaneId::Terminal(2),
+        "urgency order back"
+    );
+
+    // Leaving the panel lifts it immediately.
+    rail.handle_mouse(Mouse::Hover(alpha_row as isize, 5));
+    assert!(rail.handle_mouse(Mouse::Hover(0, 5)));
+    assert!(!rail.hover_frozen);
+}
+
+#[test]
+fn reveal_scroll_keeps_entry_visible() {
+    let rows = [2, 2, 2, 2, 2];
+    assert_eq!(reveal_scroll(0, 1, &rows, 4), 0, "already visible");
+    assert_eq!(reveal_scroll(0, 4, &rows, 4), 3, "scrolls down to show it");
+    assert_eq!(reveal_scroll(3, 1, &rows, 4), 1, "scrolls up to show it");
+    assert_eq!(
+        reveal_scroll(2, 9, &rows, 4),
+        2,
+        "out-of-range index ignored"
+    );
+}
+
+/// The cursor row renders in reverse video and is scrolled into view.
+#[test]
+fn cursor_is_rendered_and_revealed() {
+    let items = (1..=12)
+        .map(|pane| {
+            item(
+                pane,
+                "Tab #1",
+                "t",
+                agent(AttentionStatus::Working, &format!("agent{pane:02}")),
+            )
+        })
+        .collect();
+    let mut rail = rail_with(items);
+    render::render(&mut rail, 39, 30);
+    rail.run_command(RailCommand::Prev); // last entry
+    let out = render::render(&mut rail, 39, 30);
+    let lines = rendered_lines(&out);
+    let row = lines
+        .iter()
+        .position(|l| strip_ansi(l).contains("agent12"))
+        .expect("last entry scrolled into view");
+    assert!(lines[row].contains("\u{1b}[7m"), "cursor label row marked");
+    assert!(
+        lines[row - 1].contains("\u{1b}[7m"),
+        "cursor context row marked"
+    );
+    assert!(rail.agents_scroll > 0);
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("\u{1b}[7m")).count(),
+        2,
+        "only the cursor entry is marked"
+    );
+    for line in &lines {
+        assert_eq!(display_width(line), 30);
+    }
+}
+
+/// Denied permissions render an explanation in place of an empty rail.
+#[test]
+fn permission_denied_renders_explanation() {
+    let mut rail = rail_with(vec![]);
+    rail.permission_denied = true;
+    let out = render::render(&mut rail, 20, 30);
+    let lines = rendered_lines(&out);
+    assert_eq!(lines.len(), 20);
+    for line in &lines {
+        assert_eq!(display_width(line), 30, "{line:?}");
+    }
+    let plain = strip_ansi(&out);
+    assert!(plain.contains("permissions denied"));
+    assert!(plain.contains("reload"));
+    assert!(rail.hits.is_empty());
 }

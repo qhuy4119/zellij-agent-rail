@@ -14,7 +14,7 @@ plugin driven entirely by push events**:
 | Pane/tab state | `TabUpdate`, `PaneUpdate` events |
 | Agent status (working / blocked / done / failed) | `PaneAttentionChanged`, `GlobalAttentionUpdate` events — Zellij's own attention system, fed by the **OSC 7501** protocol that Claude Code (≥ 2.1.295), Pi (≥ 1.1.0), Codex, Crush, OpenCode 2.1+ and others emit natively |
 | Other sessions + their counts | `GlobalAttentionUpdate` (cross-session, machine-wide) |
-| Jumping | `FocusTerminalPane` / `FocusSessionPane` / `SwitchSession` |
+| Jumping | `FocusTerminalPane` / `FocusPluginPane` / `FocusSessionPane` / `SwitchSession` |
 | Marking seen | `MarkSessionPaneSeen` |
 
 Zero polling, zero subprocesses, zero blocking host calls on any event path.
@@ -72,6 +72,67 @@ recorded per absolute wasm path in `~/.cache/zellij/permissions.kdl`.
 
 Mouse: click a row to jump (tab row → tab, pane row → pane, session row →
 session). Scroll over Sessions or Agents to move that list. Jumping marks the pane seen.
+While the pointer moves over the Agents list, its row order is held so a
+status change cannot slide a different row under your click.
+
+If you deny the permissions, the rail says so; focus it and reload the
+plugin (or restart the session) to be asked again.
+
+### Keyboard
+
+The rail accepts these pipe messages:
+
+| Message | Action |
+|---|---|
+| `jump-urgent` | jump to the most urgent entry in any session (needs you → failed → done) |
+| `rail-next` / `rail-prev` | move the cursor down / up the Agents list |
+| `rail-open` | jump to the entry under the cursor |
+
+Bind them in `config.kdl` with `MessagePlugin`. The plugin location (and
+any configuration block) must match the layout's exactly, otherwise Zellij
+starts a new rail instance instead of messaging the existing ones:
+
+```kdl
+keybinds {
+    shared_except "locked" {
+        bind "Alt u" {
+            MessagePlugin "file:~/.config/zellij/plugins/agent-rail.wasm" {
+                name "jump-urgent"
+            }
+        }
+        bind "Alt J" {
+            MessagePlugin "file:~/.config/zellij/plugins/agent-rail.wasm" {
+                name "rail-next"
+            }
+        }
+        bind "Alt K" {
+            MessagePlugin "file:~/.config/zellij/plugins/agent-rail.wasm" {
+                name "rail-prev"
+            }
+        }
+        bind "Alt O" {
+            MessagePlugin "file:~/.config/zellij/plugins/agent-rail.wasm" {
+                name "rail-open"
+            }
+        }
+    }
+}
+```
+
+With the `new_tab_template` layout every tab has its own rail and the
+message reaches all of them; only the rail in the active tab acts, so each
+tab keeps its own cursor.
+
+To drive the cursor with `j`/`k`/`↓`/`↑`/`Enter` directly, set
+`selectable "true"` in the plugin's configuration so the rail pane stays
+focusable after permissions are granted (it is skipped by focus cycling
+otherwise):
+
+```kdl
+plugin location="file:~/.config/zellij/plugins/agent-rail.wasm" {
+    selectable "true"
+}
+```
 
 ## Agents
 
@@ -86,7 +147,7 @@ prompt-marker detection.
 ## Status / roadmap
 
 - [x] Event-driven rendering, cross-session jump, click navigation
-- [ ] Keyboard navigation mode (j/k + Enter) via a `MessagePlugin` keybind
+- [x] Keyboard navigation (j/k + Enter, `MessagePlugin` keybinds, jump-to-urgent)
 - [ ] Live pane preview (`SetLiveView`)
 - [ ] Working spinner (`Timer`)
 - [ ] Exited-session list (`SessionUpdate` resurrectable sessions)
