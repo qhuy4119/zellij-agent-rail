@@ -40,10 +40,12 @@ use crate::status::*;
 
 /// Rows rendered before the body (top border, counts, spacer). Mouse events
 /// are pane-content-relative, so hit rows must account for these.
-const BODY_OFFSET: usize = 3;
+pub const BODY_OFFSET: usize = 3;
 /// Gutter marker for the current session's rows. A foreground-only accent
 /// stays legible whatever the terminal background is.
 const CURRENT_MARK: &str = "▌";
+/// Reverse video marks the keyboard cursor; it follows the terminal theme.
+const CURSOR_ROW_STYLE: &str = "\u{1b}[7m";
 
 /// One styled piece of a line. `text` is plain; `style` is prepended and
 /// RESET appended only if the piece is actually rendered.
@@ -215,6 +217,10 @@ fn tab_context(name: &str) -> Option<String> {
 pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
     rail.hits.clear();
 
+    if rail.permission_denied {
+        return render_permission_denied(rows, cols);
+    }
+
     if rows == 0 || cols < 3 {
         rail.agents_panel_start = 0;
         return String::new();
@@ -305,7 +311,8 @@ pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
     }
 
     // ---- AGENTS (bottom panel) ----
-    let agents = AgentList::build(rail);
+    let (entries, cursor) = rail.entries_for_render();
+    let agents = AgentList::build(entries);
     let mut agent_entries: Vec<PanelEntry> = Vec::new();
     if agents.items.is_empty() {
         let line = compose(vec![seg("   "), styled("no agents reporting", DIM)], inner);
@@ -364,10 +371,29 @@ pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
         });
     }
 
+    if let Some(index) = cursor {
+        if let Some(entry) = agent_entries.get_mut(index) {
+            for (line, _) in &mut entry.rows {
+                *line = cursor_row(line);
+            }
+        }
+    }
+
     // Keep the same top/bottom balance as the reference sidebars. The agents
     // panel gets the lower 45%; the divider is part of the fixed body.
     let body_rows = rows.saturating_sub(BODY_OFFSET + 1); // top chrome + footer
     let (sessions_height, divider_rows, agents_height) = panel_heights(body_rows);
+    if let Some(index) = cursor {
+        if std::mem::take(&mut rail.reveal_selection) {
+            let entry_rows: Vec<usize> = agent_entries.iter().map(|e| e.rows.len()).collect();
+            rail.agents_scroll = crate::model::reveal_scroll(
+                rail.agents_scroll,
+                index,
+                &entry_rows,
+                agents_height.saturating_sub(1), // minus the panel header
+            );
+        }
+    }
     let agents_top = BODY_OFFSET + sessions_height + divider_rows;
     rail.agents_panel_start = agents_top;
 
@@ -427,8 +453,7 @@ struct AgentList {
 }
 
 impl AgentList {
-    fn build(rail: &Rail) -> AgentList {
-        let entries = rail.sidebar_entries();
+    fn build(entries: Vec<Entry>) -> AgentList {
         let known_agents = entries.iter().filter(|e| e.is_agent).count();
         let items: Vec<(Entry, Hit)> = entries
             .iter()
@@ -471,7 +496,8 @@ fn identity_key(shown: &Entry) -> (String, String, String) {
 /// Chrome-less layout for panes too small for the box: one row per agent,
 /// glyph and identity only, honoring the agents scroll offset.
 fn render_compact(rail: &mut Rail, rows: usize, cols: usize) -> String {
-    let agents = AgentList::build(rail);
+    let (entries, _) = rail.entries_for_render();
+    let agents = AgentList::build(entries);
     rail.agents_panel_start = 0;
     rail.scroll_target = crate::model::ScrollTarget::Agents;
 
@@ -602,6 +628,61 @@ fn compact_session_line(
         parts.push(styled(format!(" · {trailing}"), DIM));
     }
     compose(parts, inner)
+}
+
+/// Mark the keyboard cursor row, keeping the mark through the
+/// segment-level resets emitted by `compose`.
+fn cursor_row(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    out.push_str(CURSOR_ROW_STYLE);
+    out.push_str(&line.replace(RESET, &format!("{RESET}{CURSOR_ROW_STYLE}")));
+    out.push_str(RESET);
+    out
+}
+
+/// Without its permissions the rail receives no state, so it explains how
+/// to recover instead of rendering an empty-looking list.
+fn render_permission_denied(rows: usize, cols: usize) -> String {
+    if rows == 0 || cols < 6 {
+        return String::new();
+    }
+    let inner = cols - 2;
+    let message = "permissions denied — focus this pane and reload the plugin to grant them";
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in message.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if graphemes::display_width(&candidate) + 1 > inner && !current.is_empty() {
+            lines.push(std::mem::replace(&mut current, word.to_string()));
+        } else {
+            current = candidate;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    let mut out = boxed_top(cols, "zellij");
+    let body_rows = rows.saturating_sub(2);
+    for i in 0..body_rows {
+        out.push('\n');
+        let text = match i.checked_sub(1).and_then(|n| lines.get(n)) {
+            Some(text) => compose(vec![seg(" "), styled(text.clone(), C_FAILED)], inner),
+            None => " ".repeat(inner),
+        };
+        out.push('│');
+        out.push_str(&text);
+        out.push('│');
+    }
+    if rows >= 2 {
+        out.push('\n');
+        out.push_str(&boxed_bottom(cols, "permissions denied"));
+    }
+    out
 }
 
 fn entry_identity(entry: &Entry) -> String {

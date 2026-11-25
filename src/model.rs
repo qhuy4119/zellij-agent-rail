@@ -20,6 +20,13 @@ use std::collections::BTreeMap;
 
 use zellij_tile::prelude::*;
 
+use crate::host::HostAction;
+
+/// How long the agents list keeps its displayed order after the last mouse
+/// movement over it, so a row cannot move under a pointer that is about to
+/// click it.
+const HOVER_FREEZE_MS: u32 = 1500;
+
 /// A clickable region produced during render, consumed on the next mouse
 /// event. `row` is the pane-content row the hit occupies.
 #[derive(Clone, Debug)]
@@ -43,6 +50,7 @@ pub struct Entry {
     /// The pane's title, as a fallback identity.
     pub title: String,
     pub tab_name: String,
+    pub tab_id: usize,
     /// The status to display: current, or a remembered completion.
     pub status: AttentionStatus,
     /// Full attention, for hints (blocked kind, progress, exit code).
@@ -54,6 +62,48 @@ pub enum ScrollTarget {
     Sessions,
     #[default]
     Agents,
+}
+
+/// Commands accepted from pipes (e.g. a `MessagePlugin` keybind) and, for
+/// the cursor ones, from keys while the rail pane is focused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailCommand {
+    /// Focus the most urgent entry: needs-you, then failed, then done.
+    JumpUrgent,
+    Next,
+    Prev,
+    Open,
+}
+
+impl RailCommand {
+    pub fn from_pipe_name(name: &str) -> Option<RailCommand> {
+        match name {
+            "jump-urgent" => Some(RailCommand::JumpUrgent),
+            "rail-next" => Some(RailCommand::Next),
+            "rail-prev" => Some(RailCommand::Prev),
+            "rail-open" => Some(RailCommand::Open),
+            _ => None,
+        }
+    }
+
+    pub fn from_key(key: &KeyWithModifier) -> Option<RailCommand> {
+        if !key.has_no_modifiers() {
+            return None;
+        }
+        match key.bare_key {
+            BareKey::Char('j') | BareKey::Down => Some(RailCommand::Next),
+            BareKey::Char('k') | BareKey::Up => Some(RailCommand::Prev),
+            BareKey::Enter => Some(RailCommand::Open),
+            _ => None,
+        }
+    }
+}
+
+/// Identity of an agents-list entry; stable across re-sorting.
+pub type EntryKey = (String, PaneId);
+
+fn entry_key(entry: &Entry) -> EntryKey {
+    (entry.session.clone(), entry.pane_id)
 }
 
 #[derive(Default)]
@@ -85,6 +135,34 @@ pub struct Rail {
     pub scroll_target: ScrollTarget,
     /// Top row of the lower agents panel, set during render.
     pub agents_panel_start: usize,
+
+    /// Position of the tab the user is looking at, from TabUpdate.
+    pub active_tab: Option<usize>,
+    /// This plugin instance's own pane id, used to find the tab it lives in.
+    pub own_plugin_id: Option<u32>,
+    /// The user refused the requested permissions; the rail cannot show or
+    /// do anything until the plugin is reloaded and they are granted.
+    pub permission_denied: bool,
+
+    /// Keyboard cursor over the agents list, by entry identity so it follows
+    /// the entry through re-sorting.
+    pub selected: Option<EntryKey>,
+    /// Last list index of the cursor, used to land on a neighbour when the
+    /// selected entry disappears.
+    pub selected_index: usize,
+    /// Set when the cursor moves; the next render scrolls it into view.
+    pub reveal_selection: bool,
+
+    /// Entry identities in the order last rendered.
+    pub display_order: Vec<EntryKey>,
+    /// While the pointer moves over the agents panel the rendered order is
+    /// kept, so a status change cannot shift rows into a pending click.
+    pub hover_frozen: bool,
+    hover_timer_armed: bool,
+    hover_moved_since_arm: bool,
+
+    /// Host side effects queued by state changes, drained by the plugin.
+    pub pending: Vec<HostAction>,
 }
 
 impl Rail {
@@ -94,6 +172,7 @@ impl Rail {
             // briefly attribute the previous session's panes to the new one.
             self.panes = PaneManifest::default();
             self.tabs.clear();
+            self.active_tab = None;
         }
         self.current_session = global.current_session.clone();
         self.sessions = global.sessions.clone();
@@ -111,6 +190,7 @@ impl Rail {
     }
 
     pub fn set_tabs(&mut self, tabs: Vec<TabInfo>) {
+        self.active_tab = tabs.iter().find(|tab| tab.active).map(|tab| tab.position);
         self.tabs = tabs
             .into_iter()
             .map(|tab| (tab.position, (tab.tab_id, tab.name)))
@@ -257,6 +337,7 @@ impl Rail {
                 app,
                 title: item.pane_title.clone(),
                 tab_name: item.tab_name.clone(),
+                tab_id: item.tab_id,
                 status,
                 attention: item.attention.clone(),
             });
@@ -266,15 +347,167 @@ impl Rail {
                 .cmp(&crate::status::status_rank(&a.status))
                 .then_with(|| b.is_agent.cmp(&a.is_agent))
                 .then_with(|| a.app.cmp(&b.app).then_with(|| a.title.cmp(&b.title)))
+                .then_with(|| a.session.cmp(&b.session))
+                .then_with(|| a.tab_id.cmp(&b.tab_id))
+                .then_with(|| a.pane_id.cmp(&b.pane_id))
         });
+        if self.hover_frozen && !self.display_order.is_empty() {
+            // Entries not on screen yet go after the displayed ones, still
+            // in urgency order (the sort is stable).
+            entries.sort_by_key(|entry| {
+                let key = entry_key(entry);
+                self.display_order
+                    .iter()
+                    .position(|shown| *shown == key)
+                    .unwrap_or(usize::MAX)
+            });
+        }
         entries
+    }
+
+    /// Entries for rendering, plus the cursor's index among them. Records
+    /// the displayed order for hover freezing.
+    pub fn entries_for_render(&mut self) -> (Vec<Entry>, Option<usize>) {
+        let entries = self.sidebar_entries();
+        self.display_order = entries.iter().map(entry_key).collect();
+        let cursor = self.resolve_cursor(&entries);
+        (entries, cursor)
+    }
+
+    /// Locate the selected entry; if it vanished, move the cursor to the
+    /// entry now at its last index (or the last entry).
+    fn resolve_cursor(&mut self, entries: &[Entry]) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        if let Some(index) = entries.iter().position(|e| entry_key(e) == *selected) {
+            self.selected_index = index;
+            return Some(index);
+        }
+        if entries.is_empty() {
+            self.selected = None;
+            self.selected_index = 0;
+            return None;
+        }
+        let index = self.selected_index.min(entries.len() - 1);
+        self.selected = Some(entry_key(&entries[index]));
+        self.selected_index = index;
+        Some(index)
+    }
+
+    fn select(&mut self, entries: &[Entry], index: usize) {
+        self.selected = Some(entry_key(&entries[index]));
+        self.selected_index = index;
+        self.reveal_selection = true;
+    }
+
+    /// Whether this instance should act on a command that may have been
+    /// delivered to every rail instance (one per tab): only the instance in
+    /// the tab the user is looking at does.
+    pub fn owns_shared_commands(&self) -> bool {
+        let Some(own_id) = self.own_plugin_id else {
+            return false;
+        };
+        let own_tab = self
+            .panes
+            .panes
+            .iter()
+            .find(|(_, panes)| panes.iter().any(|p| p.is_plugin && p.id == own_id))
+            .map(|(position, _)| *position);
+        own_tab.is_some() && own_tab == self.active_tab
+    }
+
+    /// A named pipe message. Returns whether a re-render is needed.
+    pub fn handle_pipe(&mut self, name: &str) -> bool {
+        match RailCommand::from_pipe_name(name) {
+            Some(command) if self.owns_shared_commands() => self.run_command(command),
+            _ => false,
+        }
+    }
+
+    /// A key pressed while the rail pane is focused.
+    pub fn handle_key(&mut self, key: &KeyWithModifier) -> bool {
+        match RailCommand::from_key(key) {
+            Some(command) => self.run_command(command),
+            None => false,
+        }
+    }
+
+    pub fn run_command(&mut self, command: RailCommand) -> bool {
+        let entries = self.sidebar_entries();
+        if entries.is_empty() {
+            return false;
+        }
+        let cursor = self.resolve_cursor(&entries);
+        let last = entries.len() - 1;
+        match command {
+            RailCommand::Next => {
+                let index = cursor.map_or(0, |i| (i + 1).min(last));
+                self.select(&entries, index);
+            }
+            RailCommand::Prev => {
+                let index = cursor.map_or(last, |i| i.saturating_sub(1));
+                self.select(&entries, index);
+            }
+            RailCommand::Open => {
+                let Some(index) = cursor else {
+                    return false;
+                };
+                self.activate_entry(&entries[index]);
+            }
+            RailCommand::JumpUrgent => {
+                let Some(index) = most_urgent(&entries) else {
+                    return false;
+                };
+                self.select(&entries, index);
+                self.activate_entry(&entries[index]);
+            }
+        }
+        true
+    }
+
+    fn activate_entry(&mut self, entry: &Entry) {
+        self.activate(&Hit::Item {
+            session: entry.session.clone(),
+            pane_id: entry.pane_id,
+        });
+    }
+
+    /// The hover-freeze timer fired. Returns whether a re-render is needed.
+    pub fn on_timer(&mut self) -> bool {
+        self.hover_timer_armed = false;
+        if self.hover_frozen && self.hover_moved_since_arm {
+            self.arm_hover_timer();
+            return false;
+        }
+        std::mem::replace(&mut self.hover_frozen, false)
+    }
+
+    fn arm_hover_timer(&mut self) {
+        self.hover_timer_armed = true;
+        self.hover_moved_since_arm = false;
+        self.pending.push(HostAction::ArmTimer(HOVER_FREEZE_MS));
+    }
+
+    /// Track pointer motion for hover freezing. Returns whether a re-render
+    /// is needed (the pointer left the agents panel while it was frozen).
+    fn note_hover(&mut self, line: isize) -> bool {
+        let in_agents = line >= 0 && line as usize >= self.agents_panel_start;
+        if !in_agents {
+            return std::mem::replace(&mut self.hover_frozen, false);
+        }
+        self.hover_frozen = true;
+        if self.hover_timer_armed {
+            self.hover_moved_since_arm = true;
+        } else {
+            self.arm_hover_timer();
+        }
+        false
     }
 
     pub fn handle_mouse(&mut self, mouse: Mouse) -> bool {
         match mouse {
             Mouse::Hover(line, _) => {
                 self.set_scroll_target(line);
-                false
+                self.note_hover(line)
             }
             Mouse::LeftClick(line, column) => {
                 self.set_scroll_target(line);
@@ -302,7 +535,7 @@ impl Rail {
         let row = line.max(0) as usize;
         if row >= self.agents_panel_start {
             self.scroll_target = ScrollTarget::Agents;
-        } else if row >= 3 {
+        } else if row >= crate::render::BODY_OFFSET {
             self.scroll_target = ScrollTarget::Sessions;
         }
     }
@@ -329,20 +562,62 @@ impl Rail {
     fn activate(&mut self, hit: &Hit) {
         match hit {
             Hit::Item { session, pane_id } => {
-                mark_session_pane_seen(session, *pane_id);
-                if session == &self.current_session {
-                    if let PaneId::Terminal(id) = pane_id {
-                        focus_terminal_pane(*id, false, false);
+                self.pending.push(HostAction::MarkSeen {
+                    session: session.clone(),
+                    pane_id: *pane_id,
+                });
+                self.pending.push(if session == &self.current_session {
+                    match pane_id {
+                        PaneId::Terminal(id) => HostAction::FocusTerminal(*id),
+                        PaneId::Plugin(id) => HostAction::FocusPlugin(*id),
                     }
                 } else {
-                    focus_session_pane(session, *pane_id);
-                }
+                    HostAction::FocusSessionPane {
+                        session: session.clone(),
+                        pane_id: *pane_id,
+                    }
+                });
             }
             Hit::Session { name } => {
-                switch_session(Some(name));
+                self.pending.push(HostAction::SwitchSession(name.clone()));
             }
         }
     }
+}
+
+/// Index of the most urgent entry (needs-you, then failed, then done),
+/// earliest in list order on ties. `None` when nothing is urgent.
+pub fn most_urgent(entries: &[Entry]) -> Option<usize> {
+    let floor = crate::status::status_rank(&AttentionStatus::Done);
+    let mut best: Option<(usize, u8)> = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let rank = crate::status::status_rank(&entry.status);
+        if rank >= floor && best.map_or(true, |(_, r)| rank > r) {
+            best = Some((index, rank));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Smallest change to a whole-entry scroll offset that keeps entry `index`
+/// fully visible in `content_height` rows, given each entry's row count.
+pub fn reveal_scroll(
+    scroll: usize,
+    index: usize,
+    entry_rows: &[usize],
+    content_height: usize,
+) -> usize {
+    if index >= entry_rows.len() {
+        return scroll;
+    }
+    if index < scroll {
+        return index;
+    }
+    let mut scroll = scroll;
+    while scroll < index && entry_rows[scroll..=index].iter().sum::<usize>() > content_height {
+        scroll += 1;
+    }
+    scroll
 }
 
 fn pane_id_of(pane: &PaneInfo) -> PaneId {
