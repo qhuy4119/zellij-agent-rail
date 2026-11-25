@@ -42,6 +42,8 @@ pub const MIN_FULL_ROWS: usize = 8;
 pub const NARROW_COLS: usize = 12;
 /// The hint footer is shown only in panes at least this tall.
 const FOOTER_MIN_ROWS: usize = 16;
+/// Share of the body height given to the Sessions section by default.
+const DEFAULT_SESSIONS_PERCENT: usize = 55;
 
 // ----------------------------------------------------------------- spans
 
@@ -673,12 +675,11 @@ fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
         });
     }
 
-    // Sessions take what they need up to 40% of the body; agents get the
-    // rest, and always at least a header and two rows.
-    let sessions_h = (1 + session_rows.len())
-        .min((body * 2 / 5).max(2))
-        .min(body - 4)
-        .max(2);
+    // A fixed split keeps the Agents header at the same row however many
+    // sessions exist, so the agent list stays where the eye expects it.
+    // Agents always keep at least a header and two rows.
+    let percent = rail.sessions_percent.unwrap_or(DEFAULT_SESSIONS_PERCENT);
+    let sessions_h = (body * percent / 100).min(body - 4).max(2);
     let agents_h = body - sessions_h - 1;
 
     let mut lines: Vec<String> = Vec::with_capacity(rows);

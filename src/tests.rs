@@ -1170,3 +1170,24 @@ fn permissions_drive_selectability_and_denied_message() {
     assert!(text.contains("permissions denied") && text.contains("reload"));
     assert!(denied.hits.is_empty());
 }
+
+/// The Agents header sits at a fixed row whatever the number of sessions,
+/// and the `sessions_percent` setting moves it.
+#[test]
+fn agents_section_is_anchored_at_a_fixed_row() {
+    let agents_row = |rail: &mut Rail| {
+        plain(&frame(rail, 40, 30))
+            .iter()
+            .position(|l| l.trim_start().starts_with("Agents"))
+            .expect("agents header rendered")
+    };
+    let mut rail = sample_rail();
+    let with_all = agents_row(&mut rail);
+    rail.sessions.truncate(1);
+    rail.live_sessions.truncate(1);
+    rail.resurrectable.clear();
+    assert_eq!(agents_row(&mut rail), with_all);
+
+    rail.sessions_percent = Some(30);
+    assert!(agents_row(&mut rail) < with_all);
+}

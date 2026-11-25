@@ -187,6 +187,15 @@ plugin location="file:~/.config/zellij/plugins/agent-rail.wasm" {
 }
 ```
 
+The Agents section starts at a fixed row: Sessions take 55% of the rail's
+height by default. Set `sessions_percent` (20–80) to change the split:
+
+```kdl
+plugin location="file:~/.config/zellij/plugins/agent-rail.wasm" {
+    sessions_percent "40"
+}
+```
+
 ## Agents
 
 No hooks, no wrappers, no setup: Claude Code ≥ 2.1.295 and Pi ≥ 1.1.0 report

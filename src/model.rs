@@ -152,6 +152,9 @@ pub struct Rail {
     /// From the `selectable` configuration key: keep the pane focusable
     /// after permissions are granted so j/k/Enter reach it.
     pub selectable: bool,
+    /// From the `sessions_percent` configuration key: share of the rail's
+    /// height given to the Sessions section, 20–80.
+    pub sessions_percent: Option<usize>,
 
     /// The session this rail runs in.
     pub current_session: String,

@@ -30,6 +30,10 @@ impl ZellijPlugin for AttentionRail {
         self.state.selectable = configuration
             .get("selectable")
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        self.state.sessions_percent = configuration
+            .get("sessions_percent")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|percent| percent.clamp(20, 80));
         self.state.own_plugin_id = Some(get_plugin_ids().plugin_id);
         // Stay selectable until permissions are granted, otherwise the
         // permission prompt cannot be focused to approve it.
