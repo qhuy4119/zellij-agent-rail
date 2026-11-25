@@ -333,17 +333,24 @@ fn current_session_rows_are_highlighted() {
         .iter()
         .position(|line| line.contains("main") && line.contains("current"))
         .expect("current session row rendered");
+    // The marker is a foreground accent in the gutter: no background fill
+    // (fixed or palette) that could clash with a light or dark theme.
     assert!(
-        raw_lines[current].contains("\u{1b}[48;2;38;38;44m"),
-        "current row uses the muted charcoal selection surface"
+        plain[current].starts_with("│▌"),
+        "current row carries the gutter accent: {}",
+        plain[current]
+    );
+    assert!(
+        !raw_lines[current].contains("\u{1b}[48;"),
+        "selection uses no background color"
     );
     assert!(
         !raw_lines[current].contains("\u{1b}[7m"),
         "selection does not invert foreground and background"
     );
     assert!(
-        raw_lines[current + 1].contains("\u{1b}[48;2;38;38;44m"),
-        "current session's secondary row shares the highlight"
+        plain[current + 1].starts_with("│▌"),
+        "current session's secondary row shares the accent"
     );
 
     let other = plain
@@ -351,7 +358,7 @@ fn current_session_rows_are_highlighted() {
         .position(|line| line.contains("other"))
         .expect("other session row rendered");
     assert!(
-        !raw_lines[other].contains("\u{1b}[48;2;38;38;44m"),
+        !plain[other].contains('▌'),
         "other session is not selected"
     );
 }
@@ -659,5 +666,348 @@ fn remembered_blocked_subagent_wins_over_working_root() {
         rail.sidebar_entries()[0].status,
         AttentionStatus::NeedsYou,
         "a remembered blocked record outranks live working"
+    );
+}
+
+// ------------------------------------------------- constrained-space layout
+
+fn agent(pane: u32, app: &str, status: AttentionStatus) -> (String, AttentionItem) {
+    item(
+        pane,
+        "Tab #1",
+        &format!("t{pane}"),
+        attention(status, Some(AttentionSource::ProgramStatus), Some(app), ""),
+    )
+}
+
+/// Every registered hit must sit on a rendered row that shows the thing it
+/// activates: pane hits on a row naming the pane's agent (or the context row
+/// directly above it), session hits on a row naming the session (or its
+/// counts row directly below it).
+fn assert_hits_on_matching_rows(rail: &Rail, plain: &[String], apps: &[(PaneId, &str)]) {
+    for (row, _, _, hit) in &rail.hits {
+        let line = &plain[*row];
+        match hit {
+            Hit::Item { pane_id, .. } => {
+                let app = apps
+                    .iter()
+                    .find(|(id, _)| id == pane_id)
+                    .map(|(_, app)| *app)
+                    .expect("hit for a known pane");
+                let below = plain.get(row + 1).map(String::as_str).unwrap_or("");
+                assert!(
+                    line.contains(app) || below.contains(app),
+                    "hit row {row} does not show {app}: {line:?}"
+                );
+            }
+            Hit::Session { name } => {
+                let above = if *row > 0 { plain[row - 1].as_str() } else { "" };
+                assert!(
+                    line.contains(name.as_str()) || above.contains(name.as_str()),
+                    "hit row {row} does not show session {name}: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+/// At 10 rows the sessions panel has a single content row; the current
+/// session (normally two rows) must collapse into it rather than vanish.
+#[test]
+fn small_height_keeps_current_session_visible() {
+    let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Working)]);
+    rail.sessions[0].attention.counts.working = 1;
+    rail.sessions.push(GlobalSessionAttention {
+        name: "other".to_string(),
+        is_current: false,
+        attention: SessionAttention::default(),
+    });
+
+    let out = render::render(&mut rail, 10, 30);
+    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
+    assert_eq!(plain.len(), 10);
+    for line in &plain {
+        assert_eq!(graphemes::display_width(line), 30, "{line:?}");
+    }
+    let sessions = plain
+        .iter()
+        .position(|l| l.contains("Sessions"))
+        .expect("sessions header");
+    let current = &plain[sessions + 1];
+    assert!(current.contains("main"), "current session shown: {current}");
+    assert!(current.contains("1 run"), "counts folded into the row: {current}");
+    assert!(plain.iter().any(|l| l.contains("pi")), "agent still listed");
+    assert_hits_on_matching_rows(&rail, &plain, &[(PaneId::Terminal(1), "pi")]);
+
+    // Scrolling the one-row sessions panel reaches the other session too.
+    rail.sessions_scroll = 99;
+    let out = render::render(&mut rail, 10, 30);
+    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
+    assert!(plain[sessions + 1].contains("other"), "{}", plain[sessions + 1]);
+    let session_hit = rail
+        .hits
+        .iter()
+        .find(|(_, _, _, hit)| matches!(hit, Hit::Session { .. }))
+        .expect("other session clickable");
+    assert_eq!(session_hit.0, sessions + 1);
+}
+
+/// When an agents panel has an odd row left over, the entry that does not
+/// fit at full height is shown on one row and stays clickable.
+#[test]
+fn agent_entry_collapses_to_one_row_when_short_of_space() {
+    let mut rail = rail_with(vec![
+        agent(1, "alpha", AttentionStatus::NeedsYou),
+        agent(2, "bravo", AttentionStatus::Failed),
+        agent(3, "charlie", AttentionStatus::Working),
+    ]);
+    // 20 rows leaves five content rows in the agents panel.
+    let out = render::render(&mut rail, 20, 30);
+    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
+    assert_eq!(plain.len(), 20);
+    let charlie = plain
+        .iter()
+        .position(|l| l.contains("charlie"))
+        .expect("third agent shown in compact form");
+    assert!(plain[charlie].contains('▸'), "glyph kept: {}", plain[charlie]);
+    assert!(plain[charlie].contains("#1"), "location folded in: {}", plain[charlie]);
+    assert!(plain[charlie + 1].starts_with('╰'), "compact row fills the last slot");
+    assert_hits_on_matching_rows(
+        &rail,
+        &plain,
+        &[
+            (PaneId::Terminal(1), "alpha"),
+            (PaneId::Terminal(2), "bravo"),
+            (PaneId::Terminal(3), "charlie"),
+        ],
+    );
+    assert!(rail.hits.iter().any(|(row, _, _, hit)| *row == charlie
+        && matches!(
+            hit,
+            Hit::Item {
+                pane_id: PaneId::Terminal(3),
+                ..
+            }
+        )));
+}
+
+/// Below the boxed layout's minimum size the rail shows one row per agent,
+/// with no chrome, and clicks still land on the right agent.
+#[test]
+fn compact_mode_lists_agents_without_chrome() {
+    let mut rail = rail_with(vec![
+        agent(1, "alpha", AttentionStatus::NeedsYou),
+        agent(2, "bravo", AttentionStatus::Working),
+        agent(3, "charlie", AttentionStatus::Done),
+    ]);
+    let out = render::render(&mut rail, 2, 10);
+    let lines = rendered_lines(&out);
+    assert_eq!(lines.len(), 2, "exactly `rows` lines");
+    for line in &lines {
+        assert_eq!(display_width(line), 10, "{line:?}");
+    }
+    let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+    assert!(plain[0].starts_with("◉ alpha"), "{}", plain[0]);
+    assert!(!plain.iter().any(|l| l.contains('│') || l.contains('╭')));
+    assert_eq!(rail.hits.len(), 2, "only rendered rows are clickable");
+    assert_hits_on_matching_rows(
+        &rail,
+        &plain,
+        &[
+            (PaneId::Terminal(1), "alpha"),
+            (PaneId::Terminal(2), "bravo"),
+            (PaneId::Terminal(3), "charlie"),
+        ],
+    );
+    assert!(rail.handle_mouse(Mouse::LeftClick(1, 3)));
+
+    // Wheel scrolling reaches the agent that did not fit (working sorts
+    // below done, so it is last).
+    assert!(!plain.iter().any(|l| l.contains("bravo")));
+    rail.handle_mouse(Mouse::ScrollDown(5));
+    let out = render::render(&mut rail, 2, 10);
+    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
+    assert!(plain[1].contains("bravo"), "{}", plain[1]);
+    assert_hits_on_matching_rows(
+        &rail,
+        &plain,
+        &[
+            (PaneId::Terminal(1), "alpha"),
+            (PaneId::Terminal(2), "bravo"),
+            (PaneId::Terminal(3), "charlie"),
+        ],
+    );
+
+    // A narrow but tall pane also uses the compact layout.
+    let out = render::render(&mut rail, 39, 11);
+    let lines = rendered_lines(&out);
+    assert_eq!(lines.len(), 39);
+    assert!(lines.iter().all(|l| display_width(l) == 11));
+
+    // Only a pane with no room at all renders nothing.
+    assert!(render::render(&mut rail, 0, 30).is_empty());
+    assert!(render::render(&mut rail, 5, 2).is_empty());
+    assert!(rail.hits.is_empty());
+}
+
+// ------------------------------------------------------- status consistency
+
+fn agent_row(rail: &mut Rail, app: &str) -> String {
+    let out = render::render(rail, 39, 40);
+    rendered_lines(&out)
+        .into_iter()
+        .map(strip_ansi)
+        .find(|l| l.contains(app))
+        .expect("agent label row")
+}
+
+/// A remembered failure displayed over live progress must not show the
+/// live percentage or live text next to its ✗ glyph.
+#[test]
+fn hint_follows_displayed_status_not_live_progress() {
+    let mut live = attention(
+        AttentionStatus::Working,
+        Some(AttentionSource::ProgramStatus),
+        Some("claude"),
+        "refactoring",
+    );
+    live.detail.progress = Some(42);
+    live.remembered = Some(RememberedStatus {
+        status: AttentionStatus::Failed,
+        text: String::new(),
+        since_ms: 1,
+    });
+    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", live)]);
+    assert_eq!(rail.sidebar_entries()[0].status, AttentionStatus::Failed);
+
+    let out = render::render(&mut rail, 39, 40);
+    let plain: Vec<String> = rendered_lines(&out).into_iter().map(strip_ansi).collect();
+    let label = plain.iter().position(|l| l.contains("claude")).unwrap();
+    assert!(plain[label - 1].contains('✗'), "{}", plain[label - 1]);
+    assert!(plain[label].contains("claude · failed"), "{}", plain[label]);
+    assert!(!out.contains("42%"), "no working progress beside ✗");
+    assert!(!out.contains("refactoring"), "live working text not shown");
+}
+
+/// The remembered record's own text describes a remembered blocked state;
+/// live detail is still used when the live status is the one displayed.
+#[test]
+fn remembered_text_describes_remembered_status() {
+    let mut live = attention(
+        AttentionStatus::Working,
+        Some(AttentionSource::ProgramStatus),
+        Some("claude"),
+        "refactoring",
+    );
+    live.detail.progress = Some(42);
+    live.remembered = Some(RememberedStatus {
+        status: AttentionStatus::NeedsYou,
+        text: "approve deploy".to_string(),
+        since_ms: 1,
+    });
+    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", live)]);
+    let row = agent_row(&mut rail, "claude");
+    assert!(row.contains("claude · approve deploy"), "{row}");
+
+    let mut working = attention(
+        AttentionStatus::Working,
+        Some(AttentionSource::ProgramStatus),
+        Some("pi"),
+        "",
+    );
+    working.detail.progress = Some(42);
+    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", working)]);
+    assert!(agent_row(&mut rail, "pi").contains("pi · 42%"));
+
+    // Live text equal to the displayed label falls back to the hint.
+    let mut blocked = attention(
+        AttentionStatus::NeedsYou,
+        Some(AttentionSource::ProgramStatus),
+        Some("pi"),
+        "needs you",
+    );
+    blocked.detail.kind = Some(BlockedKind::Permission);
+    let mut rail = rail_with(vec![item(1, "Tab #1", "t1", blocked)]);
+    assert!(agent_row(&mut rail, "pi").contains("pi · permission?"));
+}
+
+// ------------------------------------------------------------ sanitizing
+
+/// Session, tab, pane and app names come from other programs; control
+/// characters in them must never reach the terminal, and wide graphemes
+/// must keep every line exactly `cols` wide.
+#[test]
+fn external_labels_are_sanitized_and_width_exact() {
+    let mut rail = rail_with(vec![
+        item(
+            1,
+            "tab\tname\r",
+            "title\u{1b}[2J",
+            attention(
+                AttentionStatus::Working,
+                Some(AttentionSource::ProgramStatus),
+                Some("ev\u{1b}]0;x\u{7}il\nagent"),
+                "line1\nline2\u{9b}31m",
+            ),
+        ),
+        item(
+            2,
+            "日本語タブ",
+            "🦀 crab",
+            attention(AttentionStatus::Failed, None, None, ""),
+        ),
+    ]);
+    rail.sessions.push(GlobalSessionAttention {
+        name: "se\nss\u{1b}[31m 漢字".to_string(),
+        is_current: false,
+        attention: SessionAttention::default(),
+    });
+
+    for (rows, cols) in [(39, 30), (39, 17), (10, 25), (4, 9)] {
+        let out = render::render(&mut rail, rows, cols);
+        let lines = rendered_lines(&out);
+        assert_eq!(lines.len(), rows, "{rows}x{cols}: no injected line breaks");
+        for line in &lines {
+            assert_eq!(display_width(line), cols, "{rows}x{cols}: {line:?}");
+        }
+        assert!(!out.contains('\t') && !out.contains('\r') && !out.contains('\u{7}'));
+        assert!(!out.contains('\u{9b}'), "C1 control stripped");
+        for raw in ["\u{1b}[2J", "\u{1b}]0;", "\u{1b}[31m "] {
+            assert!(!out.contains(raw), "{rows}x{cols}: escape {raw:?} leaked");
+        }
+    }
+
+    let out = render::render(&mut rail, 39, 40);
+    let plain = strip_ansi(&out);
+    assert!(plain.contains("ev]0;xil agent"), "line break becomes a space");
+    assert!(plain.contains("line1 line231m"), "{plain}");
+    assert!(plain.contains("se ss[31m 漢字"));
+    assert!(plain.contains("🦀 crab"));
+
+    // Clicking the session still switches to its real name.
+    assert!(rail.hits.iter().any(|(_, _, _, hit)| matches!(
+        hit,
+        Hit::Session { name } if name == "se\nss\u{1b}[31m 漢字"
+    )));
+}
+
+// ------------------------------------------------------------ pane tags
+
+/// A terminal and a plugin pane can share a numeric id; their duplicate
+/// tags must still tell them apart.
+#[test]
+fn duplicate_tags_distinguish_terminal_and_plugin_panes() {
+    let (session, terminal) = agent(3, "pi", AttentionStatus::Working);
+    let mut plugin = terminal.clone();
+    plugin.pane_id = PaneId::Plugin(3);
+    let mut rail = rail_with(vec![(session.clone(), terminal), (session, plugin)]);
+
+    let out = render::render(&mut rail, 39, 40);
+    let plain = strip_ansi(&out);
+    assert!(plain.contains("pi · p3"), "{plain}");
+    assert!(plain.contains("pi · plugin 3"), "{plain}");
+    assert_ne!(
+        render::pane_tag(PaneId::Terminal(3)),
+        render::pane_tag(PaneId::Plugin(3))
     );
 }
