@@ -3,7 +3,9 @@
 // Use with:  zellij --layout agent-rail
 // Or make it the default by copying to
 //   ~/.config/zellij/layouts/default.kdl (Linux)
-//   %USERPROFILE%\.config\zellij\layouts\default.kdl (Windows)
+//   %APPDATA%\Zellij\config\layouts\default.kdl (Windows)
+// On Windows, also change the plugin location below to the absolute path of
+// the wasm file; `zellij setup --check` prints the directories in use.
 
 layout {
     new_tab_template {

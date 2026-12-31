@@ -7,15 +7,24 @@
 //!  · dotfiles                    running, attention unknown
 //!  exited
 //!  ↺ old-project                 click to resurrect
+//!  ↺ scratch       delete? y/n   while a delete waits for its answer
 //! ──────────────────────────────
 //!  Agents                     3
 //!  ✻ claude   #2        4m ●    one row per agent
 //!    permission?                 second muted row when there is a message
 //!  π pi       larder    now ◐
 //!  ⊙ codex    #1         2h ✓
-//!
-//!  ↵ jump · j/k move
+//!    watching                    a watched pane with nothing else to say
+//!  Preview ✻ claude #2 p1        with the preview on: the cursor's agent
+//!                                rows Zellij paints the live view over
+//!  ↵ jump · j/k · ⇥ · s/m/w
 //! ```
+//!
+//! The keyboard cursor is a band over a row of the section it is in; the
+//! other section's cursor is not drawn. Problems (configuration errors, a
+//! failed action) take the bottom row in the needs-you colour. Only the
+//! full layout has room for the preview; it records where it put it in
+//! `Rail::preview_region`.
 //!
 //! Colour marks only status and app identity; everything secondary uses one
 //! muted colour, and DIM is reserved for empty-state messages. The rightmost
@@ -31,7 +40,10 @@ use std::collections::BTreeMap;
 
 use zellij_tile::prelude::*;
 
-use crate::model::{reveal_scroll, Entry, Hit, Rail, SessionRow};
+use crate::model::{
+    entry_key, reveal_scroll, Entry, EntryKey, Hit, Layout, PreviewRegion, Rail, Section,
+    SessionRow,
+};
 use crate::palette::Palette;
 use crate::status::*;
 
@@ -44,6 +56,14 @@ pub const NARROW_COLS: usize = 12;
 const FOOTER_MIN_ROWS: usize = 16;
 /// Share of the body height given to the Sessions section by default.
 const DEFAULT_SESSIONS_PERCENT: usize = 55;
+/// Share of the body height given to the preview, header included.
+const PREVIEW_PERCENT: usize = 40;
+/// Fewest rows of live view worth showing; a pane that cannot spare them
+/// has no preview.
+const PREVIEW_MIN_VIEW_ROWS: usize = 4;
+/// Rows the full layout's lists need: the Sessions header and a row, the
+/// rule, the Agents header and two rows.
+const LISTS_MIN_ROWS: usize = 6;
 
 // ----------------------------------------------------------------- spans
 
@@ -174,9 +194,112 @@ impl Row {
 /// An agent entry may occupy more than one row; scrolling never splits it,
 /// and when its full form does not fit it collapses to its first row.
 struct PanelEntry {
+    /// The entry drawn, or `None` for a blank slot (an empty-state note, or
+    /// an entry that vanished during a hover freeze).
+    key: Option<EntryKey>,
     rows: Vec<Row>,
     spins: bool,
     label_change: Option<u64>,
+}
+
+impl PanelEntry {
+    /// The blank, unclickable slot left by an entry that vanished during a
+    /// hover freeze, so the rows below it stay put and a pane that is gone
+    /// cannot be activated.
+    fn placeholder(rows: usize, width: usize) -> PanelEntry {
+        PanelEntry {
+            key: None,
+            rows: vec![Row::plain(paint(&[], &[], width, None)); rows.max(1)],
+            spins: false,
+            label_change: None,
+        }
+    }
+
+    /// Hold the entry at `rows` rows during a hover freeze: a row it gained
+    /// is dropped, a row it lost becomes a blank row of the same entry.
+    fn pin(&mut self, rows: usize, width: usize) {
+        self.rows.truncate(rows.max(1));
+        while self.rows.len() < rows {
+            let first = &self.rows[0];
+            let pad = Row {
+                text: paint(&[], &[], width, first.bg.as_deref()),
+                bg: first.bg.clone(),
+                hit: first.hit.clone(),
+            };
+            self.rows.push(pad);
+        }
+    }
+}
+
+/// Arrange per-entry panels (in entry order) into drawing slots, following
+/// `Rail::agent_slots`. Also returns the slot holding the keyboard cursor.
+fn into_slots(
+    rail: &mut Rail,
+    panels: Vec<PanelEntry>,
+    width: usize,
+) -> (Vec<PanelEntry>, Option<usize>) {
+    let cursor = rail.agent_cursor();
+    let slots = rail.agent_slots();
+    let cursor_slot = cursor.and_then(|c| slots.iter().position(|(i, _)| *i == Some(c)));
+    let mut panels: Vec<Option<PanelEntry>> = panels.into_iter().map(Some).collect();
+    let arranged = slots
+        .into_iter()
+        .map(
+            |(index, pinned)| match index.and_then(|i| panels[i].take()) {
+                Some(mut panel) => {
+                    if let Some(rows) = pinned {
+                        panel.pin(rows, width);
+                    }
+                    panel
+                }
+                None => PanelEntry::placeholder(pinned.unwrap_or(1), width),
+            },
+        )
+        .collect();
+    (arranged, cursor_slot)
+}
+
+/// The configuration problems and a failed action's message as one line in
+/// the needs-you colour, or `None` when there is nothing to report.
+fn error_line(rail: &Rail, width: usize) -> Option<String> {
+    let messages: Vec<&str> = rail
+        .config_errors
+        .iter()
+        .map(String::as_str)
+        .chain(rail.notice.as_ref().map(|(text, _)| text.as_str()))
+        .collect();
+    if messages.is_empty() {
+        return None;
+    }
+    let text = display_text(&messages.join(" · "));
+    Some(paint(
+        &[gap(1), sp(text, &rail.palette.needs)],
+        &[],
+        width,
+        None,
+    ))
+}
+
+/// The glyph in an agent's status column and its colour. A muted agent
+/// shows the mute mark instead of a status.
+fn entry_glyph<'a>(entry: &Entry, palette: &'a Palette, frame: usize) -> (&'static str, &'a str) {
+    if entry.attention.is_muted() {
+        (MUTED_GLYPH, palette.muted.as_str())
+    } else {
+        (
+            status_glyph(entry.status, frame),
+            palette.status(entry.status),
+        )
+    }
+}
+
+/// What to say in place of an empty agents list.
+fn empty_agents_note(rail: &Rail, short: bool) -> &'static str {
+    match (rail.attention_disabled, short) {
+        (true, _) => "attention disabled",
+        (false, true) => "no agents",
+        (false, false) => "no agents reporting",
+    }
 }
 
 // ------------------------------------------------------------ text helpers
@@ -268,11 +391,30 @@ fn entry_identity(entry: &Entry) -> String {
         .unwrap_or_else(|| "pane".to_string())
 }
 
-/// The message shown under an entry. It always describes the displayed
-/// status: when that status comes from the remembered record rather than
-/// the live one, the live text and detail (progress, exit code, blocked
-/// kind) belong to a different state and are not used.
+/// The message shown under an entry: what its status says, else the task
+/// the program last reported, else "watching" when a Zellij watch is armed
+/// on the pane. The task tells apart several idle agents of one app, whose
+/// status says nothing.
 pub(crate) fn entry_message(entry: &Entry) -> String {
+    let message = status_message(entry);
+    if !message.is_empty() {
+        return message;
+    }
+    let task = display_text(&entry.task).trim().to_string();
+    if !task.is_empty() {
+        task
+    } else if entry.attention.watched {
+        "watching".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The message describing an entry's displayed status. When that status
+/// comes from the remembered record rather than the live one, the live text
+/// and detail (progress, exit code, blocked kind) belong to a different
+/// state and are not used.
+fn status_message(entry: &Entry) -> String {
     let live = (entry.attention.status == entry.status).then_some(&entry.attention);
     let text = match live {
         Some(attention) => attention.text.clone(),
@@ -323,19 +465,32 @@ pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
     rail.animation = Default::default();
     rail.sessions_area = (0, 0);
     rail.agents_area = (0, 0);
-    if rows == 0 || cols == 0 {
-        return String::new();
-    }
-    if rail.permission_denied {
-        return render_permission_denied(&rail.palette, rows, cols);
-    }
-    if cols < NARROW_COLS {
-        return render_strip(rail, rows, cols);
-    }
-    if rows < MIN_FULL_ROWS {
-        return render_compact(rail, rows, cols);
-    }
-    render_full(rail, rows, cols)
+    // Each layout sets the limits of the sections it scrolls; a section it
+    // does not scroll has nothing to scroll.
+    rail.sessions_max_scroll = 0;
+    rail.agents_max_scroll = 0;
+    rail.shown_layout.clear();
+    rail.drawn_layout = None;
+    // Layouts that draw sessions say so before placing any cursor.
+    rail.sessions_off_screen = true;
+    // Only the full layout has room for a preview.
+    rail.preview_region = None;
+    let out = if rows == 0 || cols == 0 {
+        String::new()
+    } else if rail.permission_denied {
+        render_permission_denied(&rail.palette, rows, cols)
+    } else if cols < NARROW_COLS {
+        render_strip(rail, rows, cols)
+    } else if rows < MIN_FULL_ROWS {
+        render_compact(rail, rows, cols)
+    } else {
+        render_full(rail, rows, cols)
+    };
+    // Offsets are part of the view fingerprint: one beyond what this frame
+    // can scroll would let the wheel change it without changing the frame.
+    rail.sessions_scroll = rail.sessions_scroll.min(rail.sessions_max_scroll);
+    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
+    out
 }
 
 // ----------------------------------------------------------------- agents
@@ -404,7 +559,13 @@ fn location_options(entry: &Entry, current_session: &str, pane: Option<String>) 
     if let Some(pane) = pane {
         options = options
             .into_iter()
-            .map(|o| if o.is_empty() { pane.clone() } else { format!("{o} {pane}") })
+            .map(|o| {
+                if o.is_empty() {
+                    pane.clone()
+                } else {
+                    format!("{o} {pane}")
+                }
+            })
             .collect();
     }
     options
@@ -436,16 +597,12 @@ fn agent_entry(
         right.push(sp(age.clone(), &palette.muted));
         right.push(gap(1));
     }
-    right.push(sp(
-        status_glyph(entry.status, frame),
-        palette.status(entry.status),
-    ));
+    let (glyph, glyph_color) = entry_glyph(entry, palette, frame);
+    right.push(sp(glyph, glyph_color));
 
     let fixed = 3 + layout.name_col + 1 + spans_width(&right);
     let room = width.saturating_sub(fixed);
-    let pane = layout
-        .is_duplicate(entry)
-        .then(|| pane_tag(entry.pane_id));
+    let pane = layout.is_duplicate(entry).then(|| pane_tag(entry.pane_id));
     let options = location_options(entry, current_session, pane);
     let location = options
         .iter()
@@ -484,14 +641,34 @@ fn agent_entry(
         });
     }
     PanelEntry {
+        key: Some(entry_key(entry)),
         rows,
         spins: entry.status == AttentionStatus::Working,
         label_change: next_label_change(entry.since_ms, now_ms),
     }
 }
 
+/// Background of an agent row: the keyboard cursor, else the focused pane's
+/// band, else none.
+fn entry_band<'a>(palette: &'a Palette, is_cursor: bool, entry: &Entry) -> Option<&'a str> {
+    if is_cursor {
+        Some(palette.cursor.as_str())
+    } else if entry.focused {
+        palette.band.as_deref()
+    } else {
+        None
+    }
+}
+
+/// The agents list in drawing order (see `Rail::agent_slots`), and the
+/// slot holding the keyboard cursor.
+fn agent_panels(rail: &mut Rail, width: usize) -> (Vec<PanelEntry>, Option<usize>) {
+    let panels = agent_entries(rail, width);
+    into_slots(rail, panels, width)
+}
+
 fn agent_entries(rail: &mut Rail, width: usize) -> Vec<PanelEntry> {
-    let cursor = rail.resolve_cursor();
+    let cursor = rail.agent_cursor();
     let palette = &rail.palette;
     let frame = rail.spinner_frame();
     let entries = rail.entries();
@@ -500,13 +677,7 @@ fn agent_entries(rail: &mut Rail, width: usize) -> Vec<PanelEntry> {
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let band = if cursor == Some(index) {
-                Some(palette.cursor.as_str())
-            } else if entry.focused {
-                palette.band.as_deref()
-            } else {
-                None
-            };
+            let band = entry_band(palette, cursor == Some(index), entry);
             agent_entry(
                 entry,
                 &layout,
@@ -531,7 +702,26 @@ fn note_animation(rail: &mut Rail, entry: &PanelEntry) {
 
 // --------------------------------------------------------------- sessions
 
-fn session_row(session: &SessionRow, palette: &Palette, width: usize) -> Row {
+/// Background of a session row: the keyboard cursor, else the current
+/// session's band, else none.
+fn session_band(palette: &Palette, is_cursor: bool, current: bool) -> Option<String> {
+    if is_cursor {
+        Some(palette.cursor.clone())
+    } else if current {
+        palette.band.clone()
+    } else {
+        None
+    }
+}
+
+/// Whether the delete question is pending for the exited session `name`.
+fn asks_delete(rail: &Rail, name: &str) -> bool {
+    rail.pending_delete
+        .as_ref()
+        .is_some_and(|(pending, _)| pending == name)
+}
+
+fn session_row(session: &SessionRow, palette: &Palette, width: usize, is_cursor: bool) -> Row {
     let (glyph, color) = match session.attention {
         Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
         None => (UNKNOWN_GLYPH, palette.muted.as_str()),
@@ -552,11 +742,7 @@ fn session_row(session: &SessionRow, palette: &Palette, width: usize) -> Row {
             ));
         }
     }
-    let bg = if session.current {
-        palette.band.clone()
-    } else {
-        None
-    };
+    let bg = session_band(palette, is_cursor, session.current);
     Row {
         text: paint(&left, &right, width, bg.as_deref()),
         bg,
@@ -566,12 +752,26 @@ fn session_row(session: &SessionRow, palette: &Palette, width: usize) -> Row {
     }
 }
 
-fn session_section_rows(rail: &Rail, width: usize) -> Vec<Row> {
+/// The Sessions section's rows, and the row holding the session cursor
+/// (`cursor` is its index among running, then exited sessions).
+fn session_section_rows(
+    rail: &Rail,
+    width: usize,
+    cursor: Option<usize>,
+) -> (Vec<Row>, Option<usize>) {
     let palette = &rail.palette;
-    let mut rows: Vec<Row> = rail
-        .session_rows()
+    let running = rail.session_rows();
+    let mut cursor_row = None;
+    let mut rows: Vec<Row> = running
         .iter()
-        .map(|s| session_row(s, palette, width))
+        .enumerate()
+        .map(|(index, s)| {
+            let is_cursor = cursor == Some(index);
+            if is_cursor {
+                cursor_row = Some(index);
+            }
+            session_row(s, palette, width, is_cursor)
+        })
         .collect();
     if rows.is_empty() {
         rows.push(Row::plain(paint(
@@ -588,7 +788,17 @@ fn session_section_rows(rail: &Rail, width: usize) -> Vec<Row> {
             width,
             None,
         )));
-        for name in &rail.resurrectable {
+        for (offset, name) in rail.resurrectable.iter().enumerate() {
+            let is_cursor = cursor == Some(running.len() + offset);
+            if is_cursor {
+                cursor_row = Some(rows.len());
+            }
+            let bg = session_band(palette, is_cursor, false);
+            let right = if asks_delete(rail, name) {
+                vec![gap(1), sp("delete? y/n", &palette.needs), gap(1)]
+            } else {
+                Vec::new()
+            };
             rows.push(Row {
                 text: paint(
                     &[
@@ -597,16 +807,35 @@ fn session_section_rows(rail: &Rail, width: usize) -> Vec<Row> {
                         gap(1),
                         sp(display_text(name), &palette.muted),
                     ],
-                    &[],
+                    &right,
                     width,
-                    None,
+                    bg.as_deref(),
                 ),
-                bg: None,
+                bg,
                 hit: Some(Hit::Session { name: name.clone() }),
             });
         }
     }
-    rows
+    (rows, cursor_row)
+}
+
+/// The session cursor's index, when the cursor is in the Sessions section
+/// and this frame shows it. Call only after the layout has decided whether
+/// it shows sessions.
+fn session_cursor(rail: &mut Rail) -> Option<usize> {
+    let cursor = rail.resolve_session_cursor();
+    cursor.filter(|_| rail.cursor_in_sessions())
+}
+
+/// Scroll a one-row-per-session list so a session cursor that just moved
+/// is visible in `content` rows.
+fn reveal_session_row(rail: &mut Rail, cursor_row: Option<usize>, total: usize, content: usize) {
+    if let Some(row) = cursor_row {
+        if std::mem::take(&mut rail.reveal_session) {
+            rail.sessions_scroll =
+                reveal_scroll(rail.sessions_scroll, row, &vec![1; total], content);
+        }
+    }
 }
 
 // ------------------------------------------------------------ full layout
@@ -623,7 +852,12 @@ fn scrollbar(total: usize, visible: usize, offset: usize) -> Option<(usize, usiz
     Some((top, len))
 }
 
-fn bar_cell(bar: Option<(usize, usize)>, row: usize, bg: Option<&str>, palette: &Palette) -> String {
+fn bar_cell(
+    bar: Option<(usize, usize)>,
+    row: usize,
+    bg: Option<&str>,
+    palette: &Palette,
+) -> String {
     let (glyph, fg) = match bar {
         None => (" ", ""),
         Some((top, len)) if row >= top && row < top + len => ("▕", palette.muted.as_str()),
@@ -642,30 +876,114 @@ fn header(title: &str, count: Option<usize>, palette: &Palette, width: usize) ->
 
 /// Smallest offset at which the tail of the list fits at full height. The
 /// last entry always stays reachable, collapsed to one row if necessary.
-fn max_entry_scroll(entries: &[PanelEntry], content_height: usize) -> usize {
-    let mut remaining: usize = entries.iter().map(|entry| entry.rows.len()).sum();
+fn max_entry_scroll(heights: &[usize], content_height: usize) -> usize {
+    let mut remaining: usize = heights.iter().sum();
     let mut scroll = 0;
-    while remaining > content_height && scroll + 1 < entries.len() {
-        remaining -= entries[scroll].rows.len();
+    while remaining > content_height && scroll + 1 < heights.len() {
+        remaining -= heights[scroll];
         scroll += 1;
     }
     scroll
 }
 
+/// Where the full layout puts the agents list's slots in its rows.
+pub(crate) struct SlotFit {
+    /// The scroll offset (in whole slots), limited to `max_scroll`.
+    pub scroll: usize,
+    pub max_scroll: usize,
+    /// Rows drawn of each slot: all of them, only the first for the slot
+    /// that does not fit whole, none for a slot off screen.
+    pub drawn: Vec<usize>,
+    /// The scrollbar thumb, `None` when everything fits.
+    pub bar: Option<(usize, usize)>,
+}
+
+/// Fit slots of the given heights (each at least 1) into `content` rows,
+/// starting at slot `scroll`. The renderer draws from this, and the view
+/// fingerprint uses it to know what the full layout shows.
+pub(crate) fn fit_slots(heights: &[usize], scroll: usize, content: usize) -> SlotFit {
+    let max_scroll = max_entry_scroll(heights, content);
+    let scroll = scroll.min(max_scroll);
+    let total: usize = heights.iter().sum();
+    let offset: usize = heights[..scroll.min(heights.len())].iter().sum();
+    let mut used = 0;
+    let drawn = heights
+        .iter()
+        .enumerate()
+        .map(|(slot, &rows)| {
+            let remaining = content.saturating_sub(used);
+            if slot < scroll || remaining == 0 {
+                return 0;
+            }
+            let shown = if rows <= remaining { rows } else { 1 };
+            used += shown;
+            shown
+        })
+        .collect();
+    SlotFit {
+        scroll,
+        max_scroll,
+        drawn,
+        bar: scrollbar(total, content, offset),
+    }
+}
+
+/// Rows of the preview, header included, in a full-layout body of `body`
+/// rows, or 0 when that would leave the lists less than they need.
+fn preview_height(body: usize) -> usize {
+    let rows = (body * PREVIEW_PERCENT / 100).max(1 + PREVIEW_MIN_VIEW_ROWS);
+    if body >= rows + LISTS_MIN_ROWS {
+        rows
+    } else {
+        0
+    }
+}
+
+/// The line above the live view, naming the previewed agent and where it
+/// is, down to its pane.
+fn preview_header(entry: &Entry, current_session: &str, palette: &Palette, width: usize) -> String {
+    let kind = AppKind::of(entry.app.as_deref());
+    let name_color = if kind == AppKind::Pane {
+        palette.text.as_str()
+    } else {
+        palette.app(kind)
+    };
+    let location = location_options(entry, current_session, Some(pane_tag(entry.pane_id)))
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let left = [
+        gap(1),
+        bold("Preview", &palette.muted),
+        gap(1),
+        sp(kind.icon(), palette.app(kind)),
+        gap(1),
+        sp(display_text(&entry_identity(entry)), name_color),
+        gap(1),
+        sp(location, &palette.muted),
+    ];
+    paint(&left, &[], width, None)
+}
+
 fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
     let palette = rail.palette.clone();
     let width = cols - 1; // the last column holds the scrollbar
-    let footer = rows >= FOOTER_MIN_ROWS;
+                          // A problem to report takes the footer row, in panes too short for
+                          // the hint as well, so it is seen whatever the pane height.
+    let error = error_line(rail, cols);
+    let footer = rows >= FOOTER_MIN_ROWS || error.is_some();
     let body = rows - usize::from(footer);
 
-    let session_rows = session_section_rows(rail, width);
-    let mut agents = agent_entries(rail, width);
+    rail.sessions_off_screen = false;
+    let cursor = session_cursor(rail);
+    let (session_rows, session_cursor_row) = session_section_rows(rail, width, cursor);
+    let (mut agents, cursor) = agent_panels(rail, width);
     let known_agents = rail.entries().iter().filter(|e| e.is_agent).count();
-    let cursor = rail.resolve_cursor();
     if agents.is_empty() {
         agents.push(PanelEntry {
+            key: None,
             rows: vec![Row::plain(paint(
-                &[gap(3), dim("no agents reporting")],
+                &[gap(3), dim(empty_agents_note(rail, false))],
                 &[],
                 width,
                 None,
@@ -675,12 +993,18 @@ fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
         });
     }
 
+    // The preview, when shown, takes the bottom of the body; the lists
+    // share what is left.
+    let preview = rail.preview_entry();
+    let preview_h = preview.map_or(0, |_| preview_height(body));
+    let lists = body - preview_h;
+
     // A fixed split keeps the Agents header at the same row however many
     // sessions exist, so the agent list stays where the eye expects it.
     // Agents always keep at least a header and two rows.
     let percent = rail.sessions_percent.unwrap_or(DEFAULT_SESSIONS_PERCENT);
-    let sessions_h = (body * percent / 100).min(body - 4).max(2);
-    let agents_h = body - sessions_h - 1;
+    let sessions_h = (lists * percent / 100).min(lists - 4).max(2);
+    let agents_h = lists - sessions_h - 1;
 
     let mut lines: Vec<String> = Vec::with_capacity(rows);
     let mut hits = Vec::new();
@@ -688,6 +1012,7 @@ fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
     // Sessions.
     lines.push(header("Sessions", None, &palette, cols));
     let content = sessions_h - 1;
+    reveal_session_row(rail, session_cursor_row, session_rows.len(), content);
     rail.sessions_max_scroll = session_rows.len().saturating_sub(content);
     rail.sessions_scroll = rail.sessions_scroll.min(rail.sessions_max_scroll);
     let bar = scrollbar(session_rows.len(), content, rail.sessions_scroll);
@@ -713,66 +1038,103 @@ fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
     }
     rail.sessions_area = (0, sessions_h);
 
-    lines.push(paint(&[sp("─".repeat(cols), &palette.rule)], &[], cols, None));
+    lines.push(paint(
+        &[sp("─".repeat(cols), &palette.rule)],
+        &[],
+        cols,
+        None,
+    ));
 
     // Agents.
     let agents_top = lines.len();
     lines.push(header("Agents", Some(known_agents), &palette, cols));
     let content = agents_h - 1;
+    let heights: Vec<usize> = agents.iter().map(|e| e.rows.len()).collect();
     if let Some(index) = cursor {
         if std::mem::take(&mut rail.reveal_selection) {
-            let entry_rows: Vec<usize> = agents.iter().map(|e| e.rows.len()).collect();
-            rail.agents_scroll = reveal_scroll(rail.agents_scroll, index, &entry_rows, content);
+            rail.agents_scroll = reveal_scroll(rail.agents_scroll, index, &heights, content);
         }
     }
-    rail.agents_max_scroll = max_entry_scroll(&agents, content);
-    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
-    let total: usize = agents.iter().map(|e| e.rows.len()).sum();
-    let offset: usize = agents[..rail.agents_scroll]
-        .iter()
-        .map(|e| e.rows.len())
-        .sum();
-    let bar = scrollbar(total, content, offset);
+    let fit = fit_slots(&heights, rail.agents_scroll, content);
+    rail.agents_max_scroll = fit.max_scroll;
+    rail.agents_scroll = fit.scroll;
+    rail.drawn_layout = Some(Layout::Full);
     let mut used = 0;
-    for entry in agents.iter().skip(rail.agents_scroll) {
-        let remaining = content - used;
-        if remaining == 0 {
-            break;
-        }
-        let shown: &[Row] = if entry.rows.len() <= remaining {
-            &entry.rows
-        } else {
-            &entry.rows[..1]
-        };
-        note_animation(rail, entry);
-        for row in shown {
-            let y = lines.len();
-            if let Some(hit) = &row.hit {
-                hits.push((y, 0, cols, hit.clone()));
+    let mut shown_layout = Vec::with_capacity(agents.len());
+    for (slot, entry) in agents.iter().enumerate() {
+        let shown = fit.drawn[slot];
+        if shown > 0 {
+            note_animation(rail, entry);
+            for row in &entry.rows[..shown] {
+                let y = lines.len();
+                if let Some(hit) = &row.hit {
+                    hits.push((y, 0, cols, hit.clone()));
+                }
+                lines.push(format!(
+                    "{}{}",
+                    row.text,
+                    bar_cell(fit.bar, used, row.bg.as_deref(), &palette)
+                ));
+                used += 1;
             }
-            lines.push(format!(
-                "{}{}",
-                row.text,
-                bar_cell(bar, used, row.bg.as_deref(), &palette)
-            ));
-            used += 1;
+        }
+        // An entry off screen keeps its full height for a hover freeze.
+        let drawn = if shown > 0 { shown } else { entry.rows.len() };
+        if let Some(key) = &entry.key {
+            shown_layout.push((key.clone(), drawn));
         }
     }
+    rail.shown_layout = shown_layout;
     while used < content {
         lines.push(format!(
             "{}{}",
             paint(&[], &[], width, None),
-            bar_cell(bar, used, None, &palette)
+            bar_cell(fit.bar, used, None, &palette)
         ));
         used += 1;
     }
     rail.agents_area = (agents_top, agents_top + agents_h);
 
-    if footer {
-        let hint = if rail.selectable {
-            "↵ jump · j/k move"
-        } else {
-            "click to jump · scroll"
+    if let Some(index) = preview.filter(|_| preview_h > 0) {
+        let entry = rail.entries()[index].clone();
+        let top = lines.len();
+        lines.push(preview_header(
+            &entry,
+            &rail.current_session,
+            &palette,
+            cols,
+        ));
+        // Zellij draws the live view over the rows below the header; the
+        // rail leaves them blank. A plugin pane cannot be viewed live, so
+        // its first row says so instead.
+        let view_rows = preview_h - 1;
+        for row in 0..view_rows {
+            let note = (row == 0 && matches!(entry.pane_id, PaneId::Plugin(_)))
+                .then(|| dim("no preview: plugin pane"));
+            lines.push(paint(
+                &[gap(1), note.unwrap_or_else(|| gap(0))],
+                &[],
+                cols,
+                None,
+            ));
+        }
+        rail.preview_region = Some(PreviewRegion {
+            key: entry_key(&entry),
+            x: 0,
+            y: top + 1,
+            cols,
+            rows: view_rows,
+        });
+    }
+
+    if let Some(error) = error {
+        lines.push(error);
+    } else if footer {
+        let hint = match (rail.selectable, rail.cursor_in_sessions()) {
+            (false, _) => "click to jump · scroll",
+            (true, false) if rail.preview_enabled => "↵ jump · j/k · ⇥ · s/m/w/p",
+            (true, false) => "↵ jump · j/k · ⇥ · s/m/w",
+            (true, true) => "↵ switch · j/k · ⇥ · d delete",
         };
         lines.push(paint(&[gap(1), sp(hint, &palette.muted)], &[], cols, None));
     }
@@ -786,115 +1148,225 @@ fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
 /// One row per agent with no sections, for panes too short for the full
 /// layout.
 fn render_compact(rail: &mut Rail, rows: usize, cols: usize) -> String {
-    let agents = agent_entries(rail, cols);
-    rail.scroll_target = crate::model::ScrollTarget::Agents;
-    rail.agents_area = (0, rows);
-    rail.agents_max_scroll = agents.len().saturating_sub(rows);
-    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
-
-    let mut lines: Vec<String> = Vec::with_capacity(rows);
-    if agents.is_empty() {
-        lines.push(paint(&[gap(1), dim("no agents")], &[], cols, None));
-    }
-    let skip = rail.agents_scroll;
-    for entry in agents.iter().skip(skip).take(rows) {
-        note_animation(rail, entry);
-        let row = &entry.rows[0];
-        if let Some(hit) = &row.hit {
-            rail.hits.push((lines.len(), 0, cols, hit.clone()));
-        }
-        lines.push(row.text.clone());
-    }
-    while lines.len() < rows {
-        lines.push(" ".repeat(cols));
-    }
-    lines.join("\n")
-}
-
-/// A strip of glyphs for very narrow panes: a numbered status glyph per
-/// session, a rule, then an app icon and status glyph per agent.
-fn render_strip(rail: &mut Rail, rows: usize, cols: usize) -> String {
-    let palette = rail.palette.clone();
-    let frame = rail.spinner_frame();
-    let sessions = rail.session_rows();
-    let session_h = if rows >= 3 {
-        sessions.len().min((rows / 3).max(1))
-    } else {
-        0
-    };
-    let rule = usize::from(session_h > 0);
-    let agents_h = rows - session_h - rule;
+    let error = error_line(rail, cols).filter(|_| rows >= 2);
+    let content = rows - usize::from(error.is_some());
+    let (agents, cursor) = agent_panels(rail, cols);
+    rail.scroll_target = Section::Agents;
+    rail.drawn_layout = Some(Layout::Compact);
 
     let mut lines: Vec<String> = Vec::with_capacity(rows);
     let mut hits = Vec::new();
-    for (index, session) in sessions.iter().take(session_h).enumerate() {
-        let (glyph, color) = match session.attention {
-            Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
-            None => (UNKNOWN_GLYPH, palette.muted.as_str()),
-        };
-        let bg = if session.current {
-            palette.band.clone()
-        } else {
-            None
-        };
-        if !session.current {
-            hits.push((
-                lines.len(),
-                0,
-                cols,
-                Hit::Session {
-                    name: session.name.clone(),
-                },
-            ));
-        }
+    one_row_agents(rail, &agents, cursor, content, cols, &mut lines, &mut hits);
+    if agents.is_empty() {
         lines.push(paint(
-            &[sp(format!("{:>2}", index + 1), &palette.muted), sp(glyph, color)],
-            &[],
-            cols,
-            bg.as_deref(),
-        ));
-    }
-    rail.sessions_area = (0, session_h);
-    if rule > 0 {
-        lines.push(paint(&[sp("─".repeat(cols), &palette.rule)], &[], cols, None));
-    }
-
-    let agents_top = lines.len();
-    let count = rail.entries().len();
-    rail.agents_area = (agents_top, rows);
-    rail.agents_max_scroll = count.saturating_sub(agents_h);
-    rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
-    let mut spins = false;
-    for entry in rail.entries().iter().skip(rail.agents_scroll).take(agents_h) {
-        let kind = AppKind::of(entry.app.as_deref());
-        spins |= entry.status == AttentionStatus::Working;
-        hits.push((
-            lines.len(),
-            0,
-            cols,
-            Hit::Item {
-                session: entry.session.clone(),
-                pane_id: entry.pane_id,
-            },
-        ));
-        lines.push(paint(
-            &[
-                gap(1),
-                sp(kind.icon(), palette.app(kind)),
-                sp(
-                    status_glyph(entry.status, frame),
-                    palette.status(entry.status),
-                ),
-            ],
+            &[gap(1), dim(empty_agents_note(rail, true))],
             &[],
             cols,
             None,
         ));
     }
-    rail.animation.spinner = spins;
-    while lines.len() < rows {
+    while lines.len() < content {
         lines.push(" ".repeat(cols));
     }
+    lines.extend(error);
+    rail.hits = hits;
+    lines.join("\n")
+}
+
+/// The first slot a one-row-per-slot list of `slots` slots shows in
+/// `content` rows, given the wanted offset `scroll`. The renderer draws
+/// from this, and the view fingerprint uses it to know what is on screen.
+pub(crate) fn one_row_scroll(slots: usize, scroll: usize, content: usize) -> usize {
+    scroll.min(slots.saturating_sub(content))
+}
+
+/// Draw the agents list one row per slot into the next `content` lines,
+/// scrolled so a cursor that just moved is visible. Sets the section's
+/// area, scroll limit and drawn layout.
+fn one_row_agents(
+    rail: &mut Rail,
+    agents: &[PanelEntry],
+    cursor: Option<usize>,
+    content: usize,
+    cols: usize,
+    lines: &mut Vec<String>,
+    hits: &mut Vec<(usize, usize, usize, Hit)>,
+) {
+    let top = lines.len();
+    rail.agents_area = (top, top + content);
+    if let Some(index) = cursor {
+        if std::mem::take(&mut rail.reveal_selection) {
+            let entry_rows = vec![1; agents.len()];
+            rail.agents_scroll = reveal_scroll(rail.agents_scroll, index, &entry_rows, content);
+        }
+    }
+    rail.agents_max_scroll = agents.len().saturating_sub(content);
+    rail.agents_scroll = one_row_scroll(agents.len(), rail.agents_scroll, content);
+    let skip = rail.agents_scroll;
+    for entry in agents.iter().skip(skip).take(content) {
+        note_animation(rail, entry);
+        let row = &entry.rows[0];
+        if let Some(hit) = &row.hit {
+            hits.push((lines.len(), 0, cols, hit.clone()));
+        }
+        lines.push(row.text.clone());
+    }
+    rail.shown_layout = agents
+        .iter()
+        .filter_map(|entry| entry.key.clone().map(|key| (key, 1)))
+        .collect();
+}
+
+/// Session rows of the glyph strip: a numbered status glyph per running
+/// session, then a muted `↺` per exited one that can be resurrected (or
+/// `y/n` while its deletion waits for an answer). One row per session, so
+/// `cursor` is also the cursor's row.
+fn strip_session_rows(
+    rail: &Rail,
+    palette: &Palette,
+    cols: usize,
+    cursor: Option<usize>,
+) -> Vec<Row> {
+    let running = rail.session_rows();
+    let mut rows: Vec<Row> = running
+        .iter()
+        .enumerate()
+        .map(|(index, session)| {
+            let (glyph, color) = match session.attention {
+                Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
+                None => (UNKNOWN_GLYPH, palette.muted.as_str()),
+            };
+            let bg = session_band(palette, cursor == Some(index), session.current);
+            Row {
+                text: paint(
+                    &[
+                        sp(format!("{:>2}", index + 1), &palette.muted),
+                        sp(glyph, color),
+                    ],
+                    &[],
+                    cols,
+                    bg.as_deref(),
+                ),
+                bg,
+                hit: (!session.current).then(|| Hit::Session {
+                    name: session.name.clone(),
+                }),
+            }
+        })
+        .collect();
+    for (offset, name) in rail.resurrectable.iter().enumerate() {
+        let index = running.len() + offset;
+        let bg = session_band(palette, cursor == Some(index), false);
+        let mark = if asks_delete(rail, name) {
+            sp("y/n", &palette.needs)
+        } else {
+            sp("↺", &palette.muted)
+        };
+        rows.push(Row {
+            text: paint(
+                &[sp(format!("{:>2}", index + 1), &palette.muted), mark],
+                &[],
+                cols,
+                bg.as_deref(),
+            ),
+            bg,
+            hit: Some(Hit::Session { name: name.clone() }),
+        });
+    }
+    rows
+}
+
+/// A strip of glyphs for very narrow panes: the session glyphs, a rule,
+/// then an app icon and status glyph per agent.
+fn render_strip(rail: &mut Rail, rows: usize, cols: usize) -> String {
+    let palette = rail.palette.clone();
+    let frame = rail.spinner_frame();
+    let error = error_line(rail, cols).filter(|_| rows >= 2);
+    let body = rows - usize::from(error.is_some());
+
+    let session_count = rail.session_targets().len();
+    let session_h = if body >= 3 {
+        session_count.min((body / 3).max(1))
+    } else {
+        0
+    };
+    rail.sessions_off_screen = session_h == 0;
+    let cursor = session_cursor(rail);
+    let sessions = strip_session_rows(rail, &palette, cols, cursor);
+    if session_h > 0 {
+        reveal_session_row(rail, cursor, sessions.len(), session_h);
+        rail.sessions_max_scroll = sessions.len() - session_h;
+    }
+    rail.sessions_scroll = rail.sessions_scroll.min(rail.sessions_max_scroll);
+    let rule = usize::from(session_h > 0);
+    let agents_h = body - session_h - rule;
+
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    let mut hits = Vec::new();
+    for row in sessions.iter().skip(rail.sessions_scroll).take(session_h) {
+        if let Some(hit) = &row.hit {
+            hits.push((lines.len(), 0, cols, hit.clone()));
+        }
+        lines.push(row.text.clone());
+    }
+    rail.sessions_area = (0, session_h);
+    if rule > 0 {
+        lines.push(paint(
+            &[sp("─".repeat(cols), &palette.rule)],
+            &[],
+            cols,
+            None,
+        ));
+    }
+
+    let cursor = rail.agent_cursor();
+    let panels: Vec<PanelEntry> = rail
+        .entries()
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let band = entry_band(&palette, cursor == Some(index), entry);
+            let kind = AppKind::of(entry.app.as_deref());
+            let (glyph, glyph_color) = entry_glyph(entry, &palette, frame);
+            PanelEntry {
+                key: Some(entry_key(entry)),
+                rows: vec![Row {
+                    text: paint(
+                        &[
+                            gap(1),
+                            sp(kind.icon(), palette.app(kind)),
+                            sp(glyph, glyph_color),
+                        ],
+                        &[],
+                        cols,
+                        band,
+                    ),
+                    bg: band.map(str::to_string),
+                    hit: Some(Hit::Item {
+                        session: entry.session.clone(),
+                        pane_id: entry.pane_id,
+                    }),
+                }],
+                spins: entry.status == AttentionStatus::Working,
+                label_change: None,
+            }
+        })
+        .collect();
+    let (agents, cursor_slot) = into_slots(rail, panels, cols);
+    rail.drawn_layout = Some(Layout::Strip);
+    one_row_agents(
+        rail,
+        &agents,
+        cursor_slot,
+        agents_h,
+        cols,
+        &mut lines,
+        &mut hits,
+    );
+    while lines.len() < body {
+        lines.push(" ".repeat(cols));
+    }
+    lines.extend(error);
     rail.hits = hits;
     lines.join("\n")
 }

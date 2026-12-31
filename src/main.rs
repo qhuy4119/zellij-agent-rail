@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use zellij_tile::prelude::*;
 
-use crate::model::Rail;
+use crate::model::{Config, Rail};
 
 #[derive(Default)]
 struct AttentionRail {
@@ -18,59 +18,50 @@ struct AttentionRail {
 }
 
 impl AttentionRail {
-    fn flush_host_actions(&mut self) {
-        for action in self.state.pending.drain(..) {
-            host::perform(action);
+    /// Perform the queued host actions, feeding replies back to the state,
+    /// which may queue further actions. Returns whether a reply changed the
+    /// view.
+    fn flush_host_actions(&mut self) -> bool {
+        let mut redraw = false;
+        while !self.state.pending.is_empty() {
+            for action in std::mem::take(&mut self.state.pending) {
+                if let Some(reply) = host::perform(action) {
+                    redraw |= self.state.handle_reply(reply, host::now_ms());
+                }
+            }
         }
+        redraw
     }
 }
 
 impl ZellijPlugin for AttentionRail {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
-        self.state.selectable = configuration
-            .get("selectable")
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
-        self.state.sessions_percent = configuration
-            .get("sessions_percent")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .map(|percent| percent.clamp(20, 80));
+        let config = Config::parse(&configuration);
+        let permissions = config.permissions();
+        let events = config.event_types();
+        self.state.configure(config);
         self.state.own_plugin_id = Some(get_plugin_ids().plugin_id);
         // Stay selectable until permissions are granted, otherwise the
         // permission prompt cannot be focused to approve it.
         set_selectable(true);
-        request_permission(&[
-            PermissionType::ReadApplicationState,
-            PermissionType::ChangeApplicationState,
-        ]);
-        subscribe(&[
-            // Attention comes from global snapshots and pane deltas; local
-            // pane/tab manifests keep idle agents visible without polling;
-            // SessionUpdate lists sessions that did not answer the attention
-            // query, and exited ones.
-            EventType::GlobalAttentionUpdate,
-            EventType::PaneAttentionChanged,
-            EventType::TabUpdate,
-            EventType::PaneUpdate,
-            EventType::SessionUpdate,
-            EventType::ModeUpdate,
-            EventType::Visible,
-            EventType::PermissionRequestResult,
-            EventType::Mouse,
-            EventType::Key,
-            EventType::Timer,
-        ]);
+        request_permission(&permissions);
+        subscribe(&events);
     }
 
     fn update(&mut self, event: Event) -> bool {
         let redraw = self.state.handle_event(event, host::now_ms());
-        self.flush_host_actions();
-        redraw
+        self.flush_host_actions() || redraw
     }
 
     fn pipe(&mut self, pipe_message: PipeMessage) -> bool {
-        let redraw = self.state.handle_pipe(&pipe_message.name, host::now_ms());
-        self.flush_host_actions();
-        redraw
+        let redraw = match &pipe_message.source {
+            PipeSource::Cli(pipe_id) => {
+                self.state
+                    .handle_cli_pipe(&pipe_message.name, pipe_id, host::now_ms())
+            }
+            _ => self.state.handle_pipe(&pipe_message.name, host::now_ms()),
+        };
+        self.flush_host_actions() || redraw
     }
 
     fn render(&mut self, rows: usize, cols: usize) {

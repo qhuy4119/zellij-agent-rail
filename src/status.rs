@@ -35,6 +35,10 @@ pub fn status_glyph(status: AttentionStatus, frame: usize) -> &'static str {
 /// but did not answer the cross-session attention query.
 pub const UNKNOWN_GLYPH: &str = "·";
 
+/// Glyph shown in place of the status of an agent whose attention the user
+/// muted in Zellij.
+pub const MUTED_GLYPH: &str = "⊘";
+
 /// Short human label for a status.
 pub fn status_label(status: &AttentionStatus) -> &'static str {
     match status {
