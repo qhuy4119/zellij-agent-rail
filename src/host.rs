@@ -24,24 +24,32 @@ pub enum HostAction {
         session: String,
         pane_id: PaneId,
     },
-    /// Delete an exited session's saved state. Zellij does not check that
-    /// the session is exited, so the rail checks a fresh session list
-    /// first (`delete_refusal`) and refuses a session that is running.
-    DeleteDeadSession(String),
+    /// End another session, with everything running in it, and delete its
+    /// saved state so it cannot be resurrected.
+    DeleteSession(String),
+    /// End this rail's own session `name`, first moving the user to
+    /// `switch_to` when there is another session. Its saved state stays:
+    /// the rail ends with the session and cannot delete it afterwards.
+    CloseOwnSession {
+        name: String,
+        switch_to: Option<String>,
+    },
+    /// Start Zellij's own prompt for renaming this session.
+    StartRename,
     FocusTerminal(u32),
     FocusPlugin(u32),
     FocusSessionPane {
         session: String,
         pane_id: PaneId,
     },
-    /// Attach to a running session, or resurrect an exited one.
+    /// Attach to a running session.
     SwitchSession(String),
     /// Request a `Timer` event after this many milliseconds.
     ArmTimer(u32),
     SetSelectable(bool),
     /// Read the machine's session list. Zellij answers with a
     /// `SessionUpdate` that, unlike its broadcasts, includes the other
-    /// running sessions and the resurrectable ones as they are now.
+    /// running sessions as they are now.
     RefreshSessionList,
     /// Show a live preview in the rail's pane, or remove it (`None`).
     SetPreview(Option<PreviewView>),
@@ -88,17 +96,25 @@ pub enum HostReply {
         name: String,
         result: Result<(), String>,
     },
+    /// An action failed, worded for the user.
+    Failed(String),
 }
 
 pub fn perform(action: HostAction) -> Option<HostReply> {
     match action {
-        HostAction::DeleteDeadSession(name) => {
-            let result = match delete_refusal(&name, &get_session_list()) {
-                Some(reason) => Err(reason),
-                None => delete_dead_session(&name),
-            };
+        HostAction::DeleteSession(name) => {
+            let result = delete_session(&name);
             return Some(HostReply::SessionDeleted { name, result });
         }
+        HostAction::CloseOwnSession { name, switch_to } => {
+            if let Some(other) = switch_to {
+                switch_session(Some(&other));
+            }
+            if let Err(error) = kill_sessions(&[&name]) {
+                return Some(HostReply::Failed(format!("close {name} failed: {error}")));
+            }
+        }
+        HostAction::StartRename => switch_to_input_mode(&InputMode::RenameSession),
         HostAction::MarkSeen { session, pane_id } => mark_session_pane_seen(&session, pane_id),
         HostAction::MarkAllSeen => mark_all_seen(None),
         HostAction::ToggleMute { session, pane_id } => toggle_session_pane_mute(&session, pane_id),
@@ -121,31 +137,57 @@ pub fn perform(action: HostAction) -> Option<HostReply> {
     None
 }
 
-/// Why the saved state of session `name` must not be deleted, given a
-/// session list read just before the delete, or `None` when it may be.
-/// Zellij deletes whatever saved state the name has, also a running
-/// session's, and the rail's own lists can be behind a session that was
-/// just resurrected elsewhere. So only a session the read lists as exited
-/// and not as running is deleted; a failed read deletes nothing.
-pub fn delete_refusal(
+/// End session `name` and delete its saved state. The session list is read
+/// afresh first, since the rail's own can be behind.
+fn delete_session(name: &str) -> Result<(), String> {
+    match delete_plan(name, &get_session_list())? {
+        DeletePlan::KillFirst => kill_sessions(&[name])?,
+        DeletePlan::SavedStateOnly => {}
+    }
+    let Err(error) = delete_dead_session(name) else {
+        return Ok(());
+    };
+    // A session that never saved its state has none to delete.
+    match delete_plan(name, &get_session_list()) {
+        Err(reason) if reason == NOT_FOUND => Ok(()),
+        _ => Err(error),
+    }
+}
+
+const NOT_FOUND: &str = "no such session";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeletePlan {
+    KillFirst,
+    /// The session ended meanwhile; only its saved state is left.
+    SavedStateOnly,
+}
+
+/// How to delete session `name`, given a session list read just before, or
+/// why it must not be deleted. A failed read deletes nothing, and the
+/// session this rail runs in is never deleted this way.
+pub fn delete_plan(
     name: &str,
     sessions: &Result<SessionListSnapshot, String>,
-) -> Option<String> {
-    let snapshot = match sessions {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Some(format!("could not read the session list: {error}")),
-    };
-    if snapshot.live_sessions.iter().any(|s| s.name == name) {
-        return Some("it is running".to_string());
+) -> Result<DeletePlan, String> {
+    let snapshot = sessions
+        .as_ref()
+        .map_err(|error| format!("could not read the session list: {error}"))?;
+    if let Some(live) = snapshot.live_sessions.iter().find(|s| s.name == name) {
+        return if live.is_current_session {
+            Err("it is the current session".to_string())
+        } else {
+            Ok(DeletePlan::KillFirst)
+        };
     }
-    if !snapshot
+    if snapshot
         .resurrectable_sessions
         .iter()
         .any(|(exited, _)| exited == name)
     {
-        return Some("it is not an exited session".to_string());
+        return Ok(DeletePlan::SavedStateOnly);
     }
-    None
+    Err(NOT_FOUND.to_string())
 }
 
 /// Wall-clock time in Unix milliseconds. Zellij provides WASI clocks to

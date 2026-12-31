@@ -15,21 +15,21 @@ plugin driven entirely by push events**:
 | Agent status (working / blocked / done / failed) | `PaneAttentionChanged`, `GlobalAttentionUpdate` events — Zellij's own attention system, fed by the **OSC 7501** protocol that Claude Code (≥ 2.1.295), Pi (≥ 1.1.0), Codex, Crush, OpenCode 2.1+ and others emit natively |
 | Other sessions + their counts | `GlobalAttentionUpdate` (cross-session, machine-wide) |
 | Current session's name | `SessionUpdate` (its current-session entry) |
-| Every running session, exited sessions | `SessionUpdate`, refreshed by a `GetSessionList` read (see below) |
+| Every running session | `SessionUpdate`, refreshed by a `GetSessionList` read (see below) |
 | Colours | `ModeUpdate` (your Zellij theme) |
-| Jumping, resurrecting | `FocusTerminalPane` / `FocusPluginPane` / `FocusSessionPane` / `SwitchSession` |
+| Jumping | `FocusTerminalPane` / `FocusPluginPane` / `FocusSessionPane` / `SwitchSession` |
 | Marking seen, muting, watching | `MarkSessionPaneSeen` / `MarkAllSeen` / `ToggleSessionPaneMute` / `ToggleSessionPaneWatch` |
-| Deleting an exited session | `DeleteDeadSession` |
+| Deleting, closing, renaming a session | `KillSessions`, `DeleteDeadSession`, `SwitchSession`, `SwitchToMode` |
 | Live preview of an agent (opt-in) | `SetLiveView`, `LiveViewStateChanged` |
 
-Zero polling and zero subprocesses. Apart from deleting an exited session,
-which only a confirmed key press does, the one blocking host call on an event
+Zero polling and zero subprocesses. Apart from ending a session,
+which only a confirmed key press or menu click does, the one blocking host call on an event
 path is a synchronous session-list read (`GetSessionList`, covered by the
 `ReadApplicationState` permission): Zellij's `SessionUpdate` lists other
-sessions and exited ones only as of the last such read, so the rail makes
+sessions only as of the last such read, so the rail makes
 one when permissions are granted, when its tab becomes visible, when the
 set of sessions in the attention snapshot changes, and after it switches to
-or resurrects a session. Only a rail whose tab is visible reads, at most
+a session. Only a rail whose tab is visible reads, at most
 once every 3 seconds; the result reaches every rail of the session. A rail
 in a hidden tab keeps every update but rebuilds its list only when shown.
 Zellij sends tab and pane updates only to the tab on screen, so a hidden
@@ -133,9 +133,7 @@ location on each platform).
  ● larder                  ◆2     the session you are in, on a soft band
  ◐ kilnworks               ◆1
  · dotfiles                       running; its attention state is unknown
- exited
- ↺ old-project                    click to resurrect
- ↺ scratch     delete? y/n        after d, waiting for y
+ · scratch     delete? y/n        after d, waiting for y
 ──────────────────────────────
  Agents                     3
  ✻ claude    #2         4m ●
@@ -151,7 +149,7 @@ The dot is the session's most urgent status; the `◆n` count is how many of
 its agents are active (needs you, failed, done or working), coloured by the
 most urgent. A `·` dot means the session is running but did not answer
 Zellij's cross-session attention query in time, so its state is unknown.
-Exited sessions that Zellij can resurrect are listed under **exited**.
+Exited sessions are not listed; Zellij's session manager can resurrect them.
 
 **Agents** lists one row per agent, most urgent first and, within a status,
 the most recent status change first (looking at a finished agent, which turns
@@ -184,7 +182,6 @@ attention tracking is turned off, an empty Agents list says
 | `○` | idle |
 | `⊘` | muted (shown in place of the status) |
 | `·` | session state unknown |
-| `↺` | exited session; click to resurrect |
 
 Known apps get their own icon and colour: `✻` Claude Code, `π` Pi, `⊙` Codex,
 `▣` OpenCode, `✦` Gemini/Antigravity; other agents show `•`.
@@ -196,7 +193,7 @@ theme is known the rail uses the terminal's 16 colours.
 A section that does not fit shows a thin scrollbar on its right edge. In a
 pane fewer than 8 rows tall the rail lists only agents, one row each; in a
 pane narrower than 12 columns it becomes a strip of status glyphs: a
-numbered glyph per running session, then `↺` per exited one, a rule, and an
+numbered glyph per running session, a rule, and an
 app icon and status glyph per agent. Both small layouts show the keyboard
 cursor and keep it in view. The one-row-per-agent layout has no sessions,
 so there the cursor stays in the Agents list.
@@ -204,7 +201,7 @@ so there the cursor stays in the Agents list.
 A failed action (a session that could not be deleted) is reported on the
 bottom row in the needs-you colour for 10 seconds.
 
-Mouse: click a session to switch to it (or resurrect it), click an agent to
+Mouse: click a session to switch to it, click an agent to
 jump to its pane, switching tab or session as needed; jumping marks the pane
 seen. Scroll over Sessions or Agents to move that list. While the pointer
 moves over the Agents list, its rows hold still: the order and each row's
@@ -212,6 +209,32 @@ height stay as drawn, and an agent that disappears leaves a blank,
 unclickable gap, so a status change cannot slide a different row under your
 click. The list settles 1.5 s after the pointer stops or as soon as it
 leaves.
+
+Right-click opens a menu for what is under the pointer:
+
+| Right-click on | Menu |
+|---|---|
+| an agent | jump to its pane, mark seen, mute / unmute, watch / stop watching, and show / hide preview when [enabled](#live-preview) |
+| the session you are in | rename it, or close it (asks first) |
+| another session | switch to it, or delete it (asks first) |
+| anywhere else | jump to the most urgent agent, mark all seen |
+
+Click an item to run it. A click outside the menu only closes it, and it
+also closes when you scroll or the pointer leaves the rail. The menu needs a
+pane at least 12 columns wide and tall enough for its items. It is available
+while the rail is not focusable, which is the default: with
+`selectable "true"` Zellij opens its own pane menu on a right click instead.
+
+**Rename…** starts Zellij's own rename prompt: type in the session name
+shown in the tab bar, and press Enter. Zellij applies the name whenever that
+prompt is left, so with custom keybinds make sure the `renamesession` mode
+has `bind "Esc" { UndoRenameSession; SwitchToMode "Normal"; }` to cancel.
+Zellij lets a plugin rename only the session it runs in; to rename another
+session, switch to it first.
+
+**Delete…** ends the session with everything running in it and removes its
+saved state. **Close…** ends the session you are in and moves you to another
+one if there is one; its saved state stays, so it can be resurrected.
 
 If you deny the permissions, the rail says so; focus it and reload the
 plugin (or restart the session) to be asked again.
@@ -231,14 +254,14 @@ while it has focus (see below):
 | `jump-urgent` | `u` | jump to the most urgent entry in any session (needs you → failed → done) |
 | `next-urgent` | `n` | jump to the next urgent entry (needs you, failed or done) in list order, after the cursor's entry or else after the focused pane, wrapping around; repeat it to visit each in turn. It skips the focused pane while another urgent entry exists and does nothing when nothing is urgent |
 | `rail-section` | `Tab` | move the cursor between Sessions and Agents |
-| `rail-next` / `rail-prev` | `j` `k` `↓` `↑` | move the cursor down / up the list it is in. Sessions lists running sessions, then exited ones |
-| `rail-open` | `Enter` | on an agent: jump to it. On a session: switch to it if it is running, resurrect it if it exited; nothing on the session you are in |
+| `rail-next` / `rail-prev` | `j` `k` `↓` `↑` | move the cursor down / up the list it is in. |
+| `rail-open` | `Enter` | on an agent: jump to it. On a session: switch to it; nothing on the session you are in |
 | `rail-seen` | `s` | mark the cursor's agent seen without going to it |
 | `rail-seen-all` | `S` | mark every pane seen, in this session and in every other session that answered Zellij's attention query |
 | `rail-mute` | `m` | mute or unmute the cursor's agent in Zellij |
 | `rail-watch` | `w` | arm or disarm a Zellij watch on the cursor's agent |
 | `rail-preview` | `p` | show or hide a live preview of the cursor's agent (needs `preview "true"`, see [Live preview](#live-preview)) |
-| — | `d` | delete the exited session under the cursor (asks first, see below) |
+| — | `d` | delete the session under the cursor (asks first, see below) |
 
 Marking an agent seen makes Zellij hide its current status: a `working` or
 `needs you` status until the agent next reports, a done or failed one for
@@ -253,14 +276,14 @@ remembered statuses. A muted agent shows `⊘` and is never
 treated as urgent. A watch makes Zellij report the pane when its command
 finishes, exits or goes quiet; it stays armed until you turn it off.
 
-Deleting removes an exited session's saved state, so it can no longer be
-resurrected. With the cursor on an exited session, `d` puts `delete? y/n`
-on its row; `y` deletes it. Any other key, a cursor move, a mouse click,
-switching away from the rail's tab, or 5 seconds without an answer cancels.
-The rail checks again when you answer and refuses if the session is running
-or no longer listed. If Zellij cannot delete it, the row stays and the error
-is shown on the bottom row. Deleting has no pipe message and no mouse
-action: it works only from the keyboard, so it needs `selectable "true"`.
+Deleting ends a session, with everything running in it, and removes its
+saved state, so it cannot be resurrected. With the cursor on a session other
+than the one you are in, `d` puts `delete? y/n` on its row; `y` deletes it.
+Any other key, a cursor move, a mouse click, switching away from the rail's
+tab, or 5 seconds without an answer cancels. If Zellij cannot delete it, the
+row stays and the error is shown on the bottom row. Deleting has no pipe
+message: the `d` key needs `selectable "true"`, and without it the
+right-click menu deletes instead.
 
 Bind the messages in `config.kdl` with `MessagePlugin`. The plugin location (and
 any configuration block) must match the layout's exactly, otherwise Zellij
@@ -501,9 +524,9 @@ The script's logic is tested with `python -m unittest discover -s contrib`
 
 - [x] Event-driven rendering, cross-session jump, click navigation
 - [x] Keyboard navigation over sessions and agents (j/k, Tab, Enter, `MessagePlugin` keybinds, jump-to-urgent)
-- [x] Seen, mute and watch from the rail; deleting exited sessions
+- [x] Seen, mute and watch from the rail; deleting, closing and renaming sessions
 - [x] Theme-matched colours, working spinner, elapsed times
-- [x] Every running session (`SessionUpdate`), exited-session list with resurrect
+- [x] Every running session (`SessionUpdate`)
 - [x] Live pane preview of the cursor's agent (`SetLiveView`, view-only, opt-in)
 
 ## License

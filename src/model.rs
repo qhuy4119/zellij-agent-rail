@@ -6,7 +6,7 @@
 //!   remembered statuses.
 //! - `SessionUpdate` names the current session (its entry is the authority
 //!   on the name, which changes only by a committed rename) and lists the
-//!   running sessions and the exited ones that can be resurrected. Zellij's
+//!   running sessions; exited ones are not shown. Zellij's
 //!   broadcasts carry other sessions only as of the last session-list read,
 //!   so the rail asks for one (`HostAction::RefreshSessionList`) on a few
 //!   pushed, infrequent triggers, at most once per `SESSION_LIST_INTERVAL_MS`.
@@ -17,9 +17,9 @@
 //!   session name: while the user types a new name it carries the draft).
 //!
 //! No polling, no subprocesses; the only blocking host calls on an event
-//! path are that session-list read and deleting an exited session, which
-//! only a confirmed key press asks for and which reads the session list
-//! again first; its result comes back through `Rail::handle_reply`. The agents list is rebuilt only when an event changes
+//! path are that session-list read and ending a session, which only a
+//! confirmed key press or menu click asks for; its result comes back
+//! through `Rail::handle_reply`. The agents list is rebuilt only when an event changes
 //! its inputs, and an event reports a redraw only when what would be drawn
 //! actually changed (there is one rail per tab, so redundant redraws
 //! multiply). A rail whose tab is hidden keeps ingesting every event but
@@ -52,11 +52,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
 
 use zellij_tile::prelude::*;
 
 use crate::host::{HostAction, HostReply, PreviewView};
+use crate::menu::{Menu, MenuArea, MenuTarget};
 use crate::palette::Palette;
 use crate::status::{status_rank, SPINNER};
 
@@ -78,8 +78,7 @@ pub const SESSION_LIST_INTERVAL_MS: u64 = 3000;
 /// event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hit {
-    /// A running or resurrectable session; switching to it attaches to (or
-    /// resurrects) it.
+    /// A running session. Activating the current one does nothing.
     Session { name: String },
     /// An attention item (agent or urgent pane) in any session.
     Item { session: String, pane_id: PaneId },
@@ -160,6 +159,10 @@ pub struct Animation {
 /// How long a delete confirmation waits for its answer.
 pub const DELETE_CONFIRM_MS: u64 = 5000;
 
+/// Longest time a deleted session is kept out of the list while Zellij
+/// still reports it as running.
+pub const DELETED_HIDDEN_MS: u64 = 10_000;
+
 /// How long a failed action's message stays on the rail.
 pub const NOTICE_MS: u64 = 10_000;
 
@@ -175,8 +178,7 @@ pub enum RailCommand {
     /// Move the cursor down / up the section it is in.
     Next,
     Prev,
-    /// Jump to the cursor's agent, or switch to (or resurrect) the cursor's
-    /// session.
+    /// Jump to the cursor's agent, or switch to the cursor's session.
     Open,
     /// Move the cursor between the Sessions and Agents sections.
     Section,
@@ -188,8 +190,9 @@ pub enum RailCommand {
     Mute,
     /// Toggle Zellij's watch on the cursor's agent.
     Watch,
-    /// Ask to delete the exited session under the cursor. Key only: a
-    /// destructive action is offered only to a user looking at the rail.
+    /// Ask to delete the session under the cursor. Has no pipe
+    /// message: a destructive action is offered only to a user looking at
+    /// the rail.
     Delete,
     /// Show or hide the live preview of the cursor's agent.
     Preview,
@@ -330,7 +333,7 @@ impl Config {
             // Attention comes from global snapshots and pane deltas; local
             // pane/tab manifests keep idle agents visible without polling;
             // SessionUpdate lists sessions that did not answer the attention
-            // query, and exited ones.
+            // query.
             EventType::GlobalAttentionUpdate,
             EventType::PaneAttentionChanged,
             EventType::TabUpdate,
@@ -415,8 +418,6 @@ pub struct Rail {
     pub sessions: Vec<GlobalSessionAttention>,
     /// Every running session, from SessionUpdate.
     pub live_sessions: Vec<String>,
-    /// Exited sessions that can be resurrected, most recent first.
-    pub resurrectable: Vec<String>,
     /// Zellij's attention tracking is turned off, so no pane reports a
     /// status and an empty agents list says nothing about the agents.
     pub attention_disabled: bool,
@@ -497,7 +498,7 @@ pub struct Rail {
     /// The section the keyboard cursor is in. Only that section's cursor
     /// is drawn and moved; the other keeps its place for when it returns.
     pub cursor_section: Section,
-    /// Keyboard cursor over the sessions list (running, then exited), by
+    /// Keyboard cursor over the sessions list, by
     /// name so it follows the session through list changes.
     pub session_cursor: Option<String>,
     /// Last list index of the session cursor, used to land on a neighbour
@@ -509,15 +510,19 @@ pub struct Rail {
     /// The last frame drew no sessions (a layout too small for them), so
     /// the cursor cannot be in that section.
     pub sessions_off_screen: bool,
-    /// An exited session the user asked to delete, waiting for a yes until
+    /// A session the user asked to delete, waiting for a yes until
     /// the given time (Unix ms).
     pub pending_delete: Option<(String, u64)>,
-    /// Exited sessions deleted from this rail. Zellij's broadcasts keep
-    /// listing them until the next session-list read that scans the disk,
-    /// which is the first to show them gone.
-    deleted_sessions: BTreeSet<String>,
+    /// Sessions deleted from this rail, each with the time (Unix ms) until
+    /// which it is hidden: Zellij's broadcasts keep listing it until the
+    /// next session-list read. The limit lets a new session reuse the name.
+    deleted_sessions: BTreeMap<String, u64>,
     /// A failed action's message, shown until the given time (Unix ms).
     pub notice: Option<(String, u64)>,
+
+    /// The open right-click menu, and where the last frame drew it.
+    pub menu: Option<Menu>,
+    pub menu_area: Option<MenuArea>,
 
     /// The user asked for the live preview of the cursor's agent. It stays
     /// asked for while it cannot be shown (tab hidden, no room, cursor in
@@ -587,9 +592,7 @@ impl Rail {
             }
             Event::TabUpdate(tabs) => self.set_tabs(tabs),
             Event::PaneUpdate(panes) => self.set_panes(panes),
-            Event::SessionUpdate(sessions, resurrectable) => {
-                self.set_sessions(sessions, resurrectable)
-            }
+            Event::SessionUpdate(sessions, _) => self.set_sessions(sessions),
             Event::ModeUpdate(mode) => self.set_theme(mode.style.colors),
             Event::Visible(visible) => {
                 self.hidden = !visible;
@@ -600,23 +603,27 @@ impl Rail {
                     // A question the user can no longer see must not be
                     // answered by a later key.
                     self.pending_delete = None;
+                    self.close_menu();
                 }
             }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
-            Event::Key(key) => match self.pending_delete.take() {
-                // Any key answers a pending question; only yes confirms,
-                // and every other key does nothing else.
-                Some((name, until)) => {
-                    if is_yes(&key) {
-                        self.confirm_delete(&name, until);
+            Event::Key(key) => {
+                self.close_menu();
+                match self.pending_delete.take() {
+                    // Any key answers a pending question; only yes confirms,
+                    // and every other key does nothing else.
+                    Some((name, until)) => {
+                        if is_yes(&key) {
+                            self.confirm_delete(&name, until);
+                        }
+                    }
+                    None => {
+                        if let Some(command) = RailCommand::from_key(&key) {
+                            self.run_command(command);
+                        }
                     }
                 }
-                None => {
-                    if let Some(command) = RailCommand::from_key(&key) {
-                        self.run_command(command);
-                    }
-                }
-            },
+            }
             Event::Timer(_) => self.on_timer(),
             Event::LiveViewStateChanged {
                 target,
@@ -673,17 +680,22 @@ impl Rail {
         match reply {
             HostReply::SessionDeleted { name, result } => match result {
                 Ok(()) => {
-                    // No SessionUpdate follows a delete: the row goes now,
-                    // and a read confirms the list.
-                    self.resurrectable.retain(|exited| *exited != name);
-                    self.deleted_sessions.insert(name);
+                    // Its row and agents go now; a read confirms the list.
+                    self.live_sessions.retain(|live| *live != name);
+                    self.sessions.retain(|session| session.name != name);
+                    self.items.retain(|(session, _)| *session != name);
+                    self.deleted_sessions
+                        .insert(name, now_ms + DELETED_HIDDEN_MS);
                     self.session_list_due = true;
+                    self.reconcile_agent_cache();
+                    self.rebuild_entries();
                 }
                 Err(error) => {
                     self.notice =
                         Some((format!("delete {name} failed: {error}"), now_ms + NOTICE_MS));
                 }
             },
+            HostReply::Failed(message) => self.notice = Some((message, now_ms + NOTICE_MS)),
         }
         self.finish_event(false)
     }
@@ -695,6 +707,7 @@ impl Rail {
         self.plan_session_list();
         if !self.hidden {
             self.ensure_entries();
+            self.close_stale_menu();
         }
         self.withdraw_invalid_preview();
         self.plan_timers();
@@ -731,7 +744,6 @@ impl Rail {
         self.palette.hash(&mut h);
         self.current_session.hash(&mut h);
         self.session_rows().hash(&mut h);
-        self.resurrectable.hash(&mut h);
         for entry in &self.entries {
             entry.session.hash(&mut h);
             entry.pane_id.hash(&mut h);
@@ -752,6 +764,8 @@ impl Rail {
             .hash(&mut h);
         self.notice.as_ref().map(|(text, _)| text).hash(&mut h);
         self.preview_allowed().hash(&mut h);
+        self.menu.hash(&mut h);
+        self.menu_items().hash(&mut h);
         self.sessions_scroll.hash(&mut h);
         self.agents_scroll.hash(&mut h);
         h.finish()
@@ -857,10 +871,15 @@ impl Rail {
         // this session seen as a peer under its new name: a duplicate.
         let current = self.current_session.clone();
         let duplicate = |name: &str| !current.is_empty() && name == current;
+        let now = self.now_ms;
+        self.deleted_sessions.retain(|_, until| now < *until);
+        let deleted = self.deleted_sessions.clone();
+        let is_deleted = |name: &str| deleted.contains_key(name);
         self.sessions = global
             .sessions
             .into_iter()
             .filter(|s| s.is_current || !duplicate(&s.name))
+            .filter(|s| s.is_current || !is_deleted(&s.name))
             .map(|mut s| {
                 if s.is_current && !current.is_empty() {
                     s.name = current.clone();
@@ -872,6 +891,7 @@ impl Rail {
             .items
             .into_iter()
             .filter(|item| item.is_current || !duplicate(&item.session))
+            .filter(|item| item.is_current || !is_deleted(&item.session))
             .map(|item| {
                 let session = if item.is_current && !current.is_empty() {
                     current.clone()
@@ -897,9 +917,6 @@ impl Rail {
                 self.rekey_session(&old, &new);
             }
         }
-        // A session that answers the attention query is running, whatever
-        // the last session-list read said (see `set_sessions`).
-        self.resurrectable.retain(|exited| !names.contains(exited));
         self.global_session_names = Some(names);
         if self.badge_colors != global.badge_colors {
             self.badge_colors = global.badge_colors;
@@ -951,6 +968,11 @@ impl Rail {
         if let Some(name) = &mut self.session_cursor {
             rename(name);
         }
+        match self.menu.as_mut().map(|menu| &mut menu.target) {
+            Some(MenuTarget::Agent(key)) => rename_key(key),
+            Some(MenuTarget::Session(name)) => rename(name),
+            Some(MenuTarget::Rail) | None => {}
+        }
         for key in &mut self.display_order {
             rename_key(key);
         }
@@ -990,11 +1012,7 @@ impl Rail {
         }
     }
 
-    pub fn set_sessions(
-        &mut self,
-        sessions: Vec<SessionInfo>,
-        resurrectable: Vec<(String, Duration)>,
-    ) {
+    pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>) {
         // Zellij sends TabUpdate and PaneUpdate only to the plugins of the
         // tab a client is looking at, so a rail in a hidden tab would go on
         // believing its own tab is active and act on every command. The
@@ -1026,28 +1044,15 @@ impl Rail {
             .map(|s| s.name)
             .filter(|name| !self.former_names.contains(name))
             .collect();
-        // A deleted session stays hidden until an update no longer lists it
-        // as exited: from then on the name is free to be reused.
-        self.deleted_sessions.retain(|name| {
-            !live.contains(name) && resurrectable.iter().any(|(exited, _)| exited == name)
-        });
-        // The exited list is only as fresh as the last session-list read,
-        // and a read counts a session as running only once it has written
-        // its metadata, so a session resurrected elsewhere can still be
-        // offered as exited. A session that answers the attention query is
-        // running.
-        let answering: BTreeSet<&str> = self.sessions.iter().map(|s| s.name.as_str()).collect();
-        let mut exited: Vec<(String, Duration)> = resurrectable
+        // A deleted session stays hidden until an update no longer lists it:
+        // from then on the name is free to be reused.
+        let now = self.now_ms;
+        self.deleted_sessions
+            .retain(|name, until| now < *until && live.contains(name));
+        self.live_sessions = live
             .into_iter()
-            .filter(|(name, _)| {
-                !live.contains(name)
-                    && !answering.contains(name.as_str())
-                    && !self.deleted_sessions.contains(name)
-            })
+            .filter(|name| !self.deleted_sessions.contains_key(name))
             .collect();
-        exited.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        self.live_sessions = live.into_iter().collect();
-        self.resurrectable = exited.into_iter().map(|(name, _)| name).collect();
     }
 
     pub fn set_theme(&mut self, styling: Styling) {
@@ -1441,7 +1446,7 @@ impl Rail {
         Some(index)
     }
 
-    fn select(&mut self, index: usize) {
+    pub(crate) fn select(&mut self, index: usize) {
         self.selected = Some(entry_key(&self.entries[index]));
         self.selected_index = index;
         self.reveal_selection = true;
@@ -1500,12 +1505,9 @@ impl Rail {
         cursor.filter(|_| !self.cursor_in_sessions())
     }
 
-    /// Every session the session cursor can rest on: running ones in the
-    /// order drawn, then exited ones.
+    /// Every session the session cursor can rest on, in the order drawn.
     pub fn session_targets(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.session_rows().into_iter().map(|r| r.name).collect();
-        names.extend(self.resurrectable.iter().cloned());
-        names
+        self.session_rows().into_iter().map(|r| r.name).collect()
     }
 
     /// The session cursor's index in `session_targets`. If its session
@@ -1539,6 +1541,7 @@ impl Rail {
     pub fn run_command(&mut self, command: RailCommand) {
         // Any command answers a pending delete question with no.
         self.pending_delete = None;
+        self.close_menu();
         self.ensure_entries();
         match command {
             RailCommand::SeenAll => {
@@ -1655,6 +1658,13 @@ impl Rail {
             return None;
         }
         let region = self.preview_region.as_ref()?;
+        // Zellij paints the live view over the rail, so it would cover the
+        // menu.
+        if let Some(menu) = &self.menu_area {
+            if menu.overlaps(region.y, region.rows) {
+                return None;
+            }
+        }
         let (session, pane_id) = &region.key;
         if session.is_empty() || !matches!(pane_id, PaneId::Terminal(_)) {
             return None;
@@ -1779,12 +1789,22 @@ impl Rail {
         }
     }
 
-    /// Only an exited session may be deleted: Zellij's delete call removes
-    /// the saved state of any session by that name, running or not.
-    fn is_deletable(&self, name: &str) -> bool {
-        self.resurrectable.iter().any(|exited| exited == name)
-            && name != self.current_session
-            && !self.session_rows().iter().any(|row| row.name == name)
+    /// Any listed session but the rail's own can be deleted.
+    pub(crate) fn is_deletable(&self, name: &str) -> bool {
+        name != self.current_session && self.session_rows().iter().any(|row| row.name == name)
+    }
+
+    /// End `name` and delete its saved state, unless it is gone by now.
+    pub(crate) fn delete_session(&mut self, name: &str) {
+        if self.is_deletable(name) {
+            self.pending
+                .push(HostAction::DeleteSession(name.to_string()));
+        } else {
+            self.notice = Some((
+                format!("not deleted: {name} is no longer listed"),
+                self.now_ms + NOTICE_MS,
+            ));
+        }
     }
 
     /// The user said yes to deleting `name`, asked until `until`. The
@@ -1794,17 +1814,7 @@ impl Rail {
         if self.now_ms >= until || !self.cursor_in_sessions() {
             return;
         }
-        let on_cursor =
-            self.resolve_session_cursor().is_some() && self.session_cursor.as_deref() == Some(name);
-        if !self.is_deletable(name) || !on_cursor {
-            self.notice = Some((
-                format!("not deleted: {name} is not an exited session"),
-                self.now_ms + NOTICE_MS,
-            ));
-            return;
-        }
-        self.pending
-            .push(HostAction::DeleteDeadSession(name.to_string()));
+        self.delete_session(name);
     }
 
     fn activate_entry(&mut self, index: usize) {
@@ -1903,7 +1913,7 @@ impl Rail {
     }
 
     /// Ask for a session-list read once the session the user is switching
-    /// to has had time to start (or resurrect).
+    /// to has had time to start.
     fn want_session_list_after_switch(&mut self) {
         self.session_list_due = true;
         self.session_list_ready_at = self
@@ -1955,14 +1965,22 @@ impl Rail {
                 if self.outside_pane(line, column) {
                     // Zellij reports the pointer leaving the pane as a hover
                     // outside it; the pointer is no longer over any row.
+                    self.close_menu();
                     if self.hover_frozen {
                         self.unfreeze();
                     }
+                } else if self.menu.is_some() {
+                    self.hover_menu(line);
                 } else {
                     self.set_scroll_target(line);
                     self.note_hover(line);
                 }
             }
+            Mouse::RightClick(line, column) => {
+                self.pending_delete = None;
+                self.open_menu(line, column);
+            }
+            Mouse::LeftClick(line, _) if self.menu.is_some() => self.click_menu(line),
             Mouse::LeftClick(line, column) => {
                 self.pending_delete = None;
                 self.set_scroll_target(line);
@@ -1971,14 +1989,20 @@ impl Rail {
                     self.activate(&hit);
                 }
             }
-            Mouse::ScrollUp(count) => self.scroll_target_by(-(count.max(1) as isize)),
-            Mouse::ScrollDown(count) => self.scroll_target_by(count.max(1) as isize),
+            Mouse::ScrollUp(count) => {
+                self.close_menu();
+                self.scroll_target_by(-(count.max(1) as isize));
+            }
+            Mouse::ScrollDown(count) => {
+                self.close_menu();
+                self.scroll_target_by(count.max(1) as isize);
+            }
             _ => {}
         }
     }
 
     /// A pointer position beyond the last rendered frame.
-    fn outside_pane(&self, line: isize, column: usize) -> bool {
+    pub(crate) fn outside_pane(&self, line: isize, column: usize) -> bool {
         let (rows, cols) = self.frame_size;
         line < 0 || (rows > 0 && line as usize >= rows) || (cols > 0 && column >= cols)
     }
@@ -2005,14 +2029,14 @@ impl Rail {
         *scroll = moved.min(max);
     }
 
-    fn hit_at(&self, row: usize, column: usize) -> Option<&Hit> {
+    pub(crate) fn hit_at(&self, row: usize, column: usize) -> Option<&Hit> {
         self.hits
             .iter()
             .find(|(y, x0, x1, _)| *y == row && column >= *x0 && column < *x1)
             .map(|(_, _, _, hit)| hit)
     }
 
-    fn activate(&mut self, hit: &Hit) {
+    pub(crate) fn activate(&mut self, hit: &Hit) {
         match hit {
             Hit::Item { session, pane_id } => {
                 self.pending.push(HostAction::MarkSeen {
@@ -2036,8 +2060,6 @@ impl Rail {
             }
             Hit::Session { name } => {
                 if name != &self.current_session {
-                    // A resurrected session is no longer exited; the list
-                    // learns that only from a new read.
                     self.want_session_list_after_switch();
                     self.pending.push(HostAction::SwitchSession(name.clone()));
                 }

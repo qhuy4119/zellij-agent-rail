@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use zellij_tile::prelude::*;
 
-use crate::host::{delete_refusal, HostAction, HostReply, PreviewView};
+use crate::host::{delete_plan, DeletePlan, HostAction, HostReply, PreviewView};
 use crate::model::{
     most_urgent, next_urgent, reveal_scroll, Config, Entry, Hit, Rail, RailCommand, Section,
-    DELETE_CONFIRM_MS, NOTICE_MS, SESSION_LIST_INTERVAL_MS,
+    DELETED_HIDDEN_MS, DELETE_CONFIRM_MS, NOTICE_MS, SESSION_LIST_INTERVAL_MS,
 };
 use crate::palette::{luminance, rgb_of, Palette};
 use crate::render;
@@ -506,69 +506,17 @@ fn session_update_alone_names_the_current_session() {
     assert!(rail.session_rows()[0].current);
 }
 
-/// A session resurrected outside the rail can still be offered as exited by
-/// a session-list read after it answers the attention query. It is listed
-/// once, as running, so the session cursor can move past it.
+/// Exited sessions are not listed in any layout.
 #[test]
-fn a_session_answering_attention_is_not_listed_as_exited() {
-    let exited = || {
-        vec![
-            ("back".to_string(), Duration::from_secs(60)),
-            ("gone".to_string(), Duration::from_secs(90)),
-        ]
-    };
-    let mut rail = rail_with(vec![]);
-    rail.handle_event(
-        Event::SessionUpdate(vec![session_info("main", true)], exited()),
-        NOW,
-    );
-    assert_eq!(rail.resurrectable, ["back", "gone"]);
-    rail.handle_event(
-        Event::GlobalAttentionUpdate(global(vec![in_session(
-            "back",
-            agent(3, "pi", AttentionStatus::Idle),
-        )])),
-        NOW,
-    );
-    assert_eq!(rail.resurrectable, ["gone"], "back answers: it runs");
-    rail.handle_event(
-        Event::SessionUpdate(vec![session_info("main", true)], exited()),
-        NOW,
-    );
-    assert_eq!(rail.resurrectable, ["gone"], "a stale read");
-    assert_eq!(rail.session_targets(), ["main", "back", "gone"]);
-}
-
-/// Exited sessions are listed under a muted "exited" group, most recent
-/// first, and clicking one resurrects it.
-#[test]
-fn resurrectable_sessions_are_listed_and_clickable() {
-    let mut rail = rail_with(vec![]);
-    rail.handle_event(
-        Event::SessionUpdate(
-            vec![session_info("main", true)],
-            vec![
-                ("older".to_string(), Duration::from_secs(9000)),
-                ("recent".to_string(), Duration::from_secs(60)),
-                ("main".to_string(), Duration::from_secs(1)),
-            ],
-        ),
-        NOW,
-    );
-    assert_eq!(
-        rail.resurrectable,
-        ["recent", "older"],
-        "live names excluded"
-    );
+fn exited_sessions_are_not_listed() {
+    let mut rail = sample_rail();
+    assert_eq!(rail.session_targets(), ["main", "dotfiles", "kilnworks"]);
     let lines = plain(&frame(&mut rail, 24, 30));
-    let header = lines.iter().position(|l| l.trim() == "exited").unwrap();
-    assert!(lines[header + 1].contains("↺ recent"));
-    assert!(lines[header + 2].contains("↺ older"));
-    rail.handle_event(Event::Mouse(Mouse::LeftClick(header as isize + 2, 4)), NOW);
-    assert_eq!(
-        rail.pending.last(),
-        Some(&HostAction::SwitchSession("older".into()))
-    );
+    assert!(!lines
+        .iter()
+        .any(|l| l.contains("old-project") || l.contains("exited")));
+    let lines = plain(&frame(&mut rail, 24, 6));
+    assert!(!lines.iter().any(|l| l.contains('↺')));
 }
 
 // ----------------------------------------------------------------- palette
@@ -731,9 +679,9 @@ fn no_op_events_do_not_redraw() {
         !rail.handle_event(
             Event::SessionUpdate(sessions(), vec![("gone".into(), Duration::from_secs(5))]),
             NOW
-        ) || rail.resurrectable == ["gone"]
+        ),
+        "exited sessions are not shown"
     );
-    frame(&mut rail, 24, 30);
     assert!(
         !rail.handle_event(
             Event::SessionUpdate(sessions(), vec![("gone".into(), Duration::from_secs(9))]),
@@ -1747,7 +1695,6 @@ fn agents_section_is_anchored_at_a_fixed_row() {
     let with_all = agents_row(&mut rail);
     rail.sessions.truncate(1);
     rail.live_sessions.truncate(1);
-    rail.resurrectable.clear();
     assert_eq!(agents_row(&mut rail), with_all);
 
     rail.sessions_percent = Some(30);
@@ -1862,39 +1809,27 @@ fn strip_layout_reveals_and_draws_the_cursor_and_focus() {
     );
 }
 
-/// The strip scrolls its sessions and lists exited sessions after the
-/// running ones; clicking one resurrects it.
+/// The strip scrolls its sessions; clicking one switches to it.
 #[test]
-fn strip_layout_scrolls_sessions_and_lists_exited_ones() {
+fn strip_layout_scrolls_sessions() {
     let mut rail = rail_with(vec![agent(1, "pi", AttentionStatus::Working)]);
     let mut live = vec![session_info("main", true)];
     live.extend((1..=8).map(|n| session_info(&format!("s{n}"), false)));
-    rail.handle_event(
-        Event::SessionUpdate(
-            live,
-            vec![
-                ("older".to_string(), Duration::from_secs(9000)),
-                ("recent".to_string(), Duration::from_secs(60)),
-            ],
-        ),
-        NOW,
-    );
+    rail.handle_event(Event::SessionUpdate(live, vec![]), NOW);
     let lines = plain(&frame(&mut rail, 12, 6));
     assert_eq!(rail.sessions_area, (0, 4));
-    assert_eq!(rail.sessions_max_scroll, 11 - 4);
+    assert_eq!(rail.sessions_max_scroll, 9 - 4);
     assert!(lines[0].starts_with(" 1"));
 
     rail.handle_event(Event::Mouse(Mouse::Hover(1, 1)), NOW);
     assert!(rail.handle_event(Event::Mouse(Mouse::ScrollDown(100)), NOW));
-    assert_eq!(rail.sessions_scroll, 7);
+    assert_eq!(rail.sessions_scroll, 5);
     let lines = plain(&frame(&mut rail, 12, 6));
-    assert_eq!(lines[0].trim_end(), " 8·");
-    assert_eq!(lines[2].trim_end(), "10↺");
-    assert_eq!(lines[3].trim_end(), "11↺");
+    assert_eq!(lines[3].trim_end(), " 9·");
     rail.handle_event(Event::Mouse(Mouse::LeftClick(3, 1)), NOW);
     assert_eq!(
         rail.pending.last(),
-        Some(&HostAction::SwitchSession("older".into()))
+        Some(&HostAction::SwitchSession("s8".into()))
     );
 }
 
@@ -2777,7 +2712,7 @@ fn session_list_is_read_on_triggers_at_a_bounded_rate() {
     assert_eq!(session_list_reads(&rail), 0);
 }
 
-/// After switching to or resurrecting a session, the list is read once that
+/// After switching to a session, the list is read once that
 /// session has had time to start.
 #[test]
 fn session_list_is_read_after_a_switch() {
@@ -2788,13 +2723,13 @@ fn session_list_is_read_after_a_switch() {
     );
     rail.handle_event(
         Event::SessionUpdate(
-            vec![session_info("main", true)],
-            vec![("old".to_string(), Duration::from_secs(60))],
+            vec![session_info("main", true), session_info("old", false)],
+            vec![],
         ),
         NOW,
     );
     let lines = plain(&frame(&mut rail, 24, 30));
-    let old = lines.iter().position(|l| l.contains("↺ old")).unwrap();
+    let old = lines.iter().position(|l| l.contains("· old")).unwrap();
     rail.pending.clear();
     rail.handle_event(Event::Mouse(Mouse::LeftClick(old as isize, 3)), NOW);
     assert_eq!(rail.pending[0], HostAction::SwitchSession("old".into()));
@@ -3112,12 +3047,11 @@ fn only_seen_all_reaches_a_tab_without_a_rail() {
     assert_eq!(active.cursor_section, Section::Sessions);
 }
 
-/// Tab moves the cursor into Sessions; j/k move it over running and then
-/// exited sessions; Enter switches to a running session, resurrects an
-/// exited one and does nothing on the current session. Each section keeps
-/// its own cursor.
+/// Tab moves the cursor into Sessions; j/k move it over the sessions; Enter
+/// switches to one and does nothing on the current session. Each section
+/// keeps its own cursor.
 #[test]
-fn session_cursor_switches_and_resurrects() {
+fn session_cursor_moves_and_switches() {
     let mut rail = sample_rail();
     frame(&mut rail, 24, 30);
     rail.run_command(RailCommand::Next);
@@ -3143,16 +3077,9 @@ fn session_cursor_switches_and_resurrects() {
     }
     assert_eq!(
         rail.session_cursor.as_deref(),
-        Some("old-project"),
-        "running sessions, then exited ones; clamps at the end"
+        Some("kilnworks"),
+        "clamps at the end"
     );
-    rail.run_command(RailCommand::Open);
-    assert_eq!(
-        rail.pending.last(),
-        Some(&HostAction::SwitchSession("old-project".into()))
-    );
-    rail.run_command(RailCommand::Prev);
-    assert_eq!(rail.session_cursor.as_deref(), Some("kilnworks"));
     assert_eq!(rail.selected, agent, "the agents cursor did not move");
 
     rail.run_command(RailCommand::Section);
@@ -3168,7 +3095,7 @@ fn session_cursor_switches_and_resurrects() {
 }
 
 /// The session cursor follows its session by name through list changes,
-/// from running to exited, and lands on a neighbour when it disappears.
+/// and lands on a neighbour when it exits.
 #[test]
 fn session_cursor_follows_its_session_by_name() {
     let mut rail = sample_rail();
@@ -3194,10 +3121,6 @@ fn session_cursor_follows_its_session_by_name() {
 
     rail.handle_event(Event::GlobalAttentionUpdate(global(vec![])), NOW);
     rail.handle_event(update(&["main", "aaa", "dotfiles"], &["kilnworks"]), NOW);
-    assert_eq!(rail.resolve_session_cursor(), Some(3), "now exited");
-    assert_eq!(rail.session_cursor.as_deref(), Some("kilnworks"));
-
-    rail.handle_event(update(&["main", "aaa", "dotfiles"], &[]), NOW);
     assert_eq!(rail.resolve_session_cursor(), Some(2));
     assert_eq!(rail.session_cursor.as_deref(), Some("dotfiles"));
 }
@@ -3266,12 +3189,12 @@ fn session_cursor_is_drawn_and_revealed_in_every_layout_with_sessions() {
         .collect();
     assert_eq!(rows.len(), 1);
     assert!(rows[0] < rail.sessions_area.1);
-    assert_eq!(strip_ansi(&lines[rows[0]]).trim_end(), "22↺");
+    assert_eq!(strip_ansi(&lines[rows[0]]).trim_end(), "21·");
     rail.pending.clear();
     rail.run_command(RailCommand::Open);
     assert_eq!(
         rail.pending.last(),
-        Some(&HostAction::SwitchSession("gone".into()))
+        Some(&HostAction::SwitchSession("s20".into()))
     );
 
     // Compact: no sessions on screen, so the cursor stays with the agents.
@@ -3381,8 +3304,8 @@ fn watched_entries_say_so() {
 // -------------------------------------------------------- session delete
 
 /// The sample rail with permissions granted and the session cursor on the
-/// exited session `old-project`, as drawn in a 24x30 pane.
-fn rail_on_exited_session() -> Rail {
+/// running session `kilnworks`, as drawn in a 24x30 pane.
+fn rail_on_other_session() -> Rail {
     let mut rail = sample_rail();
     rail.handle_event(Event::ModeUpdate(ModeInfo::default()), NOW);
     rail.handle_event(
@@ -3391,10 +3314,10 @@ fn rail_on_exited_session() -> Rail {
     );
     frame(&mut rail, 24, 30);
     rail.run_command(RailCommand::Section);
-    for _ in 0..3 {
+    for _ in 0..2 {
         rail.run_command(RailCommand::Next);
     }
-    assert_eq!(rail.session_cursor.as_deref(), Some("old-project"));
+    assert_eq!(rail.session_cursor.as_deref(), Some("kilnworks"));
     rail.pending.clear();
     rail
 }
@@ -3403,96 +3326,102 @@ fn deletes(rail: &Rail) -> Vec<String> {
     rail.pending
         .iter()
         .filter_map(|action| match action {
-            HostAction::DeleteDeadSession(name) => Some(name.clone()),
+            HostAction::DeleteSession(name) => Some(name.clone()),
             _ => None,
         })
         .collect()
 }
 
-/// `d` on an exited session asks in place; `y` deletes it, the row goes at
-/// once and a session-list read is queued. Broadcasts that still list the
-/// session do not bring it back.
+/// `d` on another session asks in place; `y` deletes it, its row and agents
+/// go at once and a session-list read is queued. Updates that still list
+/// the session do not bring it back, until its name can have been reused.
 #[test]
-fn deleting_an_exited_session_asks_then_deletes() {
-    let mut rail = rail_on_exited_session();
+fn deleting_a_session_asks_then_deletes() {
+    let mut rail = rail_on_other_session();
     let needs = format!(";{}m", rail.palette.needs);
     assert!(press(&mut rail, BareKey::Char('d'), NOW));
     let lines = frame(&mut rail, 24, 30);
     assert_exact(&lines, 24, 30);
     let row = lines
         .iter()
-        .position(|l| strip_ansi(l).contains("old-project"))
+        .position(|l| strip_ansi(l).contains("delete? y/n"))
         .unwrap();
-    assert!(strip_ansi(&lines[row]).contains("delete? y/n"));
+    assert!(strip_ansi(&lines[row]).contains("kilnworks"));
     assert!(lines[row].contains(&needs));
-    assert!(
-        deletes(&rail).is_empty(),
-        "nothing deleted before the answer"
-    );
+    assert!(deletes(&rail).is_empty(), "not before the answer");
     let strip = frame(&mut rail, 12, 8);
     assert_exact(&strip, 12, 8);
     assert!(
         strip
             .iter()
-            .any(|l| strip_ansi(l).trim_end() == " 4y/n" && l.contains(&needs)),
+            .any(|l| strip_ansi(l).trim_end() == " 3y/n" && l.contains(&needs)),
         "{:?}",
         plain(&strip)
     );
     frame(&mut rail, 24, 30);
 
     press(&mut rail, BareKey::Char('y'), NOW + 1000);
-    assert_eq!(deletes(&rail), ["old-project"]);
+    assert_eq!(deletes(&rail), ["kilnworks"]);
     assert_eq!(rail.pending_delete, None);
 
     rail.pending.clear();
     let later = NOW + SESSION_LIST_INTERVAL_MS + 1;
     assert!(rail.handle_reply(
         HostReply::SessionDeleted {
-            name: "old-project".into(),
+            name: "kilnworks".into(),
             result: Ok(()),
         },
         later,
     ));
-    assert!(rail.resurrectable.is_empty());
     assert!(rail.pending.contains(&HostAction::RefreshSessionList));
+    assert!(rail.entries().iter().all(|e| e.session != "kilnworks"));
     let lines = plain(&frame(&mut rail, 24, 30));
-    assert!(!lines.iter().any(|l| l.contains("old-project")));
-    assert!(!lines.iter().any(|l| l.trim() == "exited"));
+    assert!(!lines.iter().any(|l| l.contains("kilnworks")));
     assert_eq!(
         rail.session_cursor.as_deref(),
-        Some("kilnworks"),
+        Some("dotfiles"),
         "the cursor lands on a neighbour"
     );
 
-    let update = |exited: &[&str]| {
+    let update = |live: &[&str]| {
         Event::SessionUpdate(
-            vec![session_info("main", true)],
-            exited
-                .iter()
-                .map(|name| (name.to_string(), Duration::from_secs(60)))
+            live.iter()
+                .map(|name| session_info(name, *name == "main"))
                 .collect(),
+            vec![],
         )
     };
-    rail.handle_event(update(&["old-project"]), later);
-    assert!(rail.resurrectable.is_empty(), "a stale broadcast");
-    rail.handle_event(update(&[]), later);
-    rail.handle_event(update(&["old-project"]), later);
-    assert_eq!(
-        rail.resurrectable,
-        ["old-project"],
-        "a later session by that name is listed again"
+    let snapshot = || {
+        Event::GlobalAttentionUpdate(global(vec![in_session(
+            "kilnworks",
+            agent(3, "codex", AttentionStatus::Done),
+        )]))
+    };
+    let listed = |rail: &Rail| rail.session_targets().contains(&"kilnworks".to_string());
+    rail.handle_event(snapshot(), later);
+    rail.handle_event(update(&["main", "kilnworks"]), later);
+    assert!(!listed(&rail) && rail.entries().is_empty(), "stale updates");
+
+    let mut waited = sample_rail();
+    waited.handle_reply(
+        HostReply::SessionDeleted {
+            name: "kilnworks".into(),
+            result: Ok(()),
+        },
+        NOW,
     );
+    waited.handle_event(update(&["main", "kilnworks"]), NOW + DELETED_HIDDEN_MS);
+    assert!(listed(&waited), "still running after the limit: shown");
+
+    rail.handle_event(update(&["main"]), later);
+    rail.handle_event(update(&["main", "kilnworks"]), later);
+    assert!(listed(&rail), "a later session by that name is listed");
 }
 
-/// `d` does nothing on a running session, on the current session or in
-/// the Agents section.
+/// `d` does nothing on the current session or in the Agents section.
 #[test]
-fn only_exited_sessions_can_be_asked_to_delete() {
-    let mut rail = rail_on_exited_session();
-    rail.run_command(RailCommand::Prev);
-    assert_eq!(rail.session_cursor.as_deref(), Some("kilnworks"));
-    press(&mut rail, BareKey::Char('d'), NOW);
-    assert_eq!(rail.pending_delete, None);
+fn only_other_sessions_can_be_asked_to_delete() {
+    let mut rail = rail_on_other_session();
     for _ in 0..3 {
         rail.run_command(RailCommand::Prev);
     }
@@ -3500,7 +3429,7 @@ fn only_exited_sessions_can_be_asked_to_delete() {
     press(&mut rail, BareKey::Char('d'), NOW);
     assert_eq!(rail.pending_delete, None);
 
-    let mut rail = rail_on_exited_session();
+    let mut rail = rail_on_other_session();
     rail.run_command(RailCommand::Section);
     press(&mut rail, BareKey::Char('d'), NOW);
     assert_eq!(rail.pending_delete, None);
@@ -3508,61 +3437,24 @@ fn only_exited_sessions_can_be_asked_to_delete() {
     assert!(deletes(&rail).is_empty());
 }
 
-/// At confirmation the model checks the session again: a session that is
-/// running again, or no longer listed, is not deleted, and the rail says
-/// so.
+/// A session that went away while the question was shown is not deleted,
+/// nor is the neighbour the cursor moved to, and the rail says so.
 #[test]
-fn delete_is_refused_unless_the_session_is_still_exited() {
-    let says_not_deleted = |rail: &mut Rail| {
-        let lines = frame(rail, 24, 30);
-        let last = strip_ansi(lines.last().unwrap());
-        assert!(last.contains("not deleted"), "{last:?}");
-    };
-
-    // Resurrected meanwhile: running again, and still in a stale exited list.
-    let mut rail = rail_on_exited_session();
+fn delete_is_refused_when_the_session_is_gone() {
+    let mut rail = rail_on_other_session();
     press(&mut rail, BareKey::Char('d'), NOW);
+    rail.handle_event(Event::GlobalAttentionUpdate(global(vec![])), NOW);
     rail.handle_event(
         Event::SessionUpdate(
-            vec![
-                session_info("main", true),
-                session_info("old-project", false),
-            ],
-            vec![("old-project".to_string(), Duration::from_secs(60))],
+            vec![session_info("main", true), session_info("dotfiles", false)],
+            vec![],
         ),
         NOW,
     );
-    assert_eq!(rail.session_cursor.as_deref(), Some("old-project"));
     press(&mut rail, BareKey::Char('y'), NOW);
     assert!(deletes(&rail).is_empty());
-    says_not_deleted(&mut rail);
-
-    // Exited as far as the session list knows, but answering the attention
-    // query: it is running.
-    let mut rail = rail_on_exited_session();
-    rail.handle_event(
-        Event::GlobalAttentionUpdate(global(vec![in_session(
-            "old-project",
-            agent(9, "pi", AttentionStatus::Working),
-        )])),
-        NOW,
-    );
-    rail.resurrectable = vec!["old-project".into()];
-    rail.pending_delete = Some(("old-project".into(), NOW + DELETE_CONFIRM_MS));
-    press(&mut rail, BareKey::Char('y'), NOW);
-    assert!(deletes(&rail).is_empty(), "old-project is running");
-    says_not_deleted(&mut rail);
-
-    // No longer in the list.
-    let mut rail = rail_on_exited_session();
-    press(&mut rail, BareKey::Char('d'), NOW);
-    rail.handle_event(
-        Event::SessionUpdate(vec![session_info("main", true)], vec![]),
-        NOW,
-    );
-    press(&mut rail, BareKey::Char('y'), NOW);
-    assert!(deletes(&rail).is_empty());
-    says_not_deleted(&mut rail);
+    let lines = plain(&frame(&mut rail, 24, 30));
+    assert!(lines[23].contains("not deleted"), "{:?}", lines[23]);
 }
 
 /// Every cancel path drops the question, and a later `y` deletes nothing:
@@ -3571,7 +3463,7 @@ fn delete_is_refused_unless_the_session_is_still_exited() {
 #[test]
 fn delete_question_is_cancelled_by_every_other_input() {
     let ask = || {
-        let mut rail = rail_on_exited_session();
+        let mut rail = rail_on_other_session();
         press(&mut rail, BareKey::Char('d'), NOW);
         assert!(rail.pending_delete.is_some());
         rail
@@ -3587,14 +3479,14 @@ fn delete_question_is_cancelled_by_every_other_input() {
     frame(&mut rail, 24, 30);
     assert!(press(&mut rail, BareKey::Char('k'), NOW), "prompt removed");
     assert_eq!(rail.pending_delete, None);
-    assert_eq!(rail.session_cursor.as_deref(), Some("old-project"));
+    assert_eq!(rail.session_cursor.as_deref(), Some("kilnworks"));
     answer_yes(&mut rail, NOW);
     let mut rail = ask();
     press(&mut rail, BareKey::Enter, NOW);
     assert!(
         !rail
             .pending
-            .contains(&HostAction::SwitchSession("old-project".into())),
+            .contains(&HostAction::SwitchSession("kilnworks".into())),
         "Enter only cancels"
     );
     answer_yes(&mut rail, NOW);
@@ -3636,8 +3528,8 @@ fn delete_question_and_notice_arm_their_timers() {
     let mut rail = rail_with(vec![]);
     rail.handle_event(
         Event::SessionUpdate(
-            vec![session_info("main", true)],
-            vec![("old".to_string(), Duration::from_secs(60))],
+            vec![session_info("main", true), session_info("old", false)],
+            vec![],
         ),
         NOW,
     );
@@ -3664,19 +3556,18 @@ fn delete_question_and_notice_arm_their_timers() {
 /// in the needs-you colour until it expires.
 #[test]
 fn failed_delete_is_reported_and_keeps_the_row() {
-    let mut rail = rail_on_exited_session();
+    let mut rail = rail_on_other_session();
     let needs = format!(";{}m", rail.palette.needs);
     press(&mut rail, BareKey::Char('d'), NOW);
     press(&mut rail, BareKey::Char('y'), NOW);
     rail.pending.clear();
     assert!(rail.handle_reply(
         HostReply::SessionDeleted {
-            name: "old-project".into(),
-            result: Err("Failed to delete dead session old-project: denied".into()),
+            name: "kilnworks".into(),
+            result: Err("Failed to delete dead session kilnworks: denied".into()),
         },
         NOW,
     ));
-    assert_eq!(rail.resurrectable, ["old-project"]);
     assert!(!rail.pending.contains(&HostAction::RefreshSessionList));
     for (rows, cols) in [(24, 30), (5, 30), (12, 6)] {
         let lines = frame(&mut rail, rows, cols);
@@ -3687,11 +3578,13 @@ fn failed_delete_is_reported_and_keeps_the_row() {
     }
     let lines = plain(&frame(&mut rail, 24, 30));
     assert!(
-        lines[23].contains("delete old-project failed"),
+        lines[23].contains("delete kilnworks failed"),
         "{:?}",
         lines[23]
     );
-    assert!(lines.iter().any(|l| l.contains("↺ old-project")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("◐ kilnworks") || l.contains("✓ kilnworks")));
 
     assert!(rail.handle_event(Event::Timer(10.0), NOW + NOTICE_MS));
     assert_eq!(rail.notice, None);
@@ -3699,52 +3592,36 @@ fn failed_delete_is_reported_and_keeps_the_row() {
     assert!(!lines[23].contains("failed"));
 }
 
-/// The rail's lists can lag a session resurrected from another terminal,
-/// so the delete itself first reads the session list afresh and deletes
-/// only a session that read lists as exited and not running; a failed read
-/// deletes nothing. A refusal is reported like a failed delete.
+/// The delete reads the session list afresh first: a running session is
+/// ended before its saved state goes, one that ended meanwhile only loses
+/// its saved state, and the current session, an unknown one or a failed
+/// read deletes nothing.
 #[test]
-fn delete_is_refused_unless_a_fresh_list_shows_the_session_exited() {
+fn delete_plan_follows_a_fresh_list() {
     let read = |live: &[&str], exited: &[&str]| -> Result<SessionListSnapshot, String> {
         Ok(SessionListSnapshot {
-            live_sessions: live.iter().map(|name| session_info(name, false)).collect(),
+            live_sessions: live
+                .iter()
+                .map(|name| session_info(name, *name == "main"))
+                .collect(),
             resurrectable_sessions: exited
                 .iter()
                 .map(|name| (name.to_string(), Duration::from_secs(60)))
                 .collect(),
         })
     };
-    assert_eq!(delete_refusal("old", &read(&["main"], &["old"])), None);
-    let running = delete_refusal("old", &read(&["main", "old"], &["old"]));
-    assert!(running.is_some_and(|reason| reason.contains("running")));
-    let gone = delete_refusal("old", &read(&["main"], &["older"]));
-    assert!(gone.is_some_and(|reason| reason.contains("not an exited session")));
-    let unread = delete_refusal("old", &Err("no reply".to_string()));
-    assert!(unread.is_some_and(|reason| reason.contains("no reply")));
-
-    let mut rail = rail_on_exited_session();
-    press(&mut rail, BareKey::Char('d'), NOW);
-    press(&mut rail, BareKey::Char('y'), NOW);
-    assert_eq!(deletes(&rail), ["old-project"]);
-    let reason = delete_refusal(
-        "old-project",
-        &read(&["main", "old-project"], &["old-project"]),
-    )
-    .unwrap();
-    rail.handle_reply(
-        HostReply::SessionDeleted {
-            name: "old-project".into(),
-            result: Err(reason),
-        },
-        NOW,
+    assert_eq!(
+        delete_plan("old", &read(&["main", "old"], &["old"])),
+        Ok(DeletePlan::KillFirst)
     );
-    assert_eq!(rail.resurrectable, ["old-project"], "the row stays");
-    let lines = plain(&frame(&mut rail, 24, 60));
-    assert!(
-        lines[23].contains("delete old-project failed: it is running"),
-        "{:?}",
-        lines[23]
+    assert_eq!(
+        delete_plan("old", &read(&["main"], &["old"])),
+        Ok(DeletePlan::SavedStateOnly)
     );
+    let refused = |name, sessions| delete_plan(name, &sessions).unwrap_err();
+    assert!(refused("main", read(&["main"], &["main"])).contains("current"));
+    assert!(refused("old", read(&["main"], &[])).contains("no such"));
+    assert!(refused("old", Err("no reply".to_string())).contains("no reply"));
 }
 
 // ------------------------------------------------------------ task text
@@ -4290,4 +4167,301 @@ fn preview_pipe_reaches_only_the_active_rail() {
     active.configure(config(&[("preview", "true")]));
     active.handle_pipe("rail-preview", NOW);
     assert!(active.preview_on);
+}
+
+// -------------------------------------------------------- right-click menu
+
+fn mouse(rail: &mut Rail, mouse: Mouse) -> bool {
+    rail.handle_event(Event::Mouse(mouse), NOW)
+}
+
+fn row_of(lines: &[String], needle: &str) -> usize {
+    lines
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("{needle} in {lines:#?}"))
+}
+
+/// Right-click the row showing `needle` and return the frame with the menu.
+fn open_menu_on(rail: &mut Rail, needle: &str) -> Vec<String> {
+    let lines = plain(&frame(rail, 24, 30));
+    let row = row_of(&lines, needle);
+    assert!(mouse(rail, Mouse::RightClick(row as isize, 5)), "redraws");
+    let lines = frame(rail, 24, 30);
+    assert_exact(&lines, 24, 30);
+    plain(&lines)
+}
+
+fn click_label(rail: &mut Rail, label: &str) {
+    let lines = plain(&frame(rail, 24, 30));
+    let row = row_of(&lines, &format!("│ {label}"));
+    rail.pending.clear();
+    mouse(rail, Mouse::LeftClick(row as isize, 5));
+}
+
+fn effects(rail: &Rail) -> Vec<HostAction> {
+    rail.pending
+        .iter()
+        .filter(|a| !matches!(a, HostAction::ArmTimer(_) | HostAction::RefreshSessionList))
+        .cloned()
+        .collect()
+}
+
+/// An agent's menu opens under its row, names it, and each item acts on it
+/// whatever the keyboard cursor is on.
+#[test]
+fn agent_menu_acts_on_the_clicked_agent() {
+    let session = "kilnworks".to_string();
+    let pane_id = PaneId::Terminal(3);
+    for (label, expected) in [
+        (
+            "Mark seen",
+            HostAction::MarkSeen {
+                session: session.clone(),
+                pane_id,
+            },
+        ),
+        (
+            "Mute",
+            HostAction::ToggleMute {
+                session: session.clone(),
+                pane_id,
+            },
+        ),
+        (
+            "Watch",
+            HostAction::ToggleWatch {
+                session: session.clone(),
+                pane_id,
+            },
+        ),
+    ] {
+        let mut rail = sample_rail();
+        let lines = open_menu_on(&mut rail, "codex");
+        let title = row_of(&lines, "╭─ codex");
+        assert!(lines[title].contains("kilnworks"), "{}", lines[title]);
+        assert!(rail.pending.iter().all(|a| *a != expected), "only opens");
+        click_label(&mut rail, label);
+        assert_eq!(effects(&rail), vec![expected]);
+        assert_eq!(rail.menu, None);
+    }
+
+    let mut rail = sample_rail();
+    open_menu_on(&mut rail, "codex");
+    click_label(&mut rail, "Jump to pane");
+    assert!(effects(&rail).contains(&HostAction::FocusSessionPane { session, pane_id }));
+}
+
+/// The labels tell what a toggle will do.
+#[test]
+fn agent_menu_labels_follow_the_agent_state() {
+    let mut watched = agent_attention(AttentionStatus::Working, "claude");
+    watched.watched = true;
+    let mut rail = rail_with(vec![item(1, "Tab #1", "t", watched)]);
+    let lines = open_menu_on(&mut rail, "claude");
+    row_of(&lines, "│ Stop watching");
+    row_of(&lines, "│ Mute");
+    assert!(!lines.iter().any(|l| l.contains("preview")), "not enabled");
+}
+
+/// Another session offers a switch, and a click on no row the actions on
+/// the whole rail.
+#[test]
+fn session_and_rail_menus() {
+    let mut rail = sample_rail();
+    open_menu_on(&mut rail, "dotfiles");
+    click_label(&mut rail, "Switch to session");
+    assert_eq!(
+        effects(&rail),
+        vec![HostAction::SwitchSession("dotfiles".into())]
+    );
+
+    let mut rail = sample_rail();
+    open_menu_on(&mut rail, "Sessions");
+    click_label(&mut rail, "Mark all seen");
+    assert_eq!(effects(&rail), vec![HostAction::MarkAllSeen]);
+}
+
+/// Deleting takes a second, separate click; a double click on "Delete…"
+/// lands on "Cancel", and a click before the question is drawn answers
+/// nothing.
+#[test]
+fn menu_delete_asks_first() {
+    let mut rail = sample_rail();
+    let lines = open_menu_on(&mut rail, "dotfiles");
+    let ask = row_of(&lines, "│ Delete…");
+    click_label(&mut rail, "Delete…");
+    assert!(deletes(&rail).is_empty());
+    let lines = plain(&frame(&mut rail, 24, 30));
+    row_of(&lines, "delete dotfiles?");
+    row_of(&lines, "Yes, end its programs");
+    assert_eq!(row_of(&lines, "│ Cancel"), ask);
+    click_label(&mut rail, "Yes");
+    assert_eq!(deletes(&rail), ["dotfiles"]);
+
+    let mut rail = sample_rail();
+    open_menu_on(&mut rail, "dotfiles");
+    mouse(&mut rail, Mouse::LeftClick(ask as isize, 5));
+    mouse(&mut rail, Mouse::LeftClick(ask as isize - 1, 5));
+    assert!(deletes(&rail).is_empty(), "the question was not drawn yet");
+}
+
+/// The current session can be renamed, through Zellij's own prompt, and
+/// closed after a question, which moves the user to another session when
+/// there is one. A left click on it still does nothing.
+#[test]
+fn current_session_menu_renames_and_closes() {
+    let mut rail = sample_rail();
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let row = row_of(&lines, "main");
+    mouse(&mut rail, Mouse::LeftClick(row as isize, 5));
+    assert!(effects(&rail).is_empty());
+
+    open_menu_on(&mut rail, "main");
+    click_label(&mut rail, "Rename…");
+    assert_eq!(effects(&rail), vec![HostAction::StartRename]);
+
+    open_menu_on(&mut rail, "main");
+    click_label(&mut rail, "Close…");
+    assert!(effects(&rail).is_empty());
+    row_of(&plain(&frame(&mut rail, 24, 30)), "close main?");
+    click_label(&mut rail, "Yes");
+    assert_eq!(
+        effects(&rail),
+        vec![HostAction::CloseOwnSession {
+            name: "main".into(),
+            switch_to: Some("dotfiles".into()),
+        }]
+    );
+
+    let mut alone = rail_with(vec![]);
+    open_menu_on(&mut alone, "main");
+    click_label(&mut alone, "Close…");
+    click_label(&mut alone, "Yes");
+    assert_eq!(
+        effects(&alone),
+        vec![HostAction::CloseOwnSession {
+            name: "main".into(),
+            switch_to: None,
+        }]
+    );
+}
+
+/// Whatever dismisses the menu does nothing else.
+#[test]
+fn menu_is_dismissed_without_side_effects() {
+    let open = || {
+        let mut rail = sample_rail();
+        open_menu_on(&mut rail, "dotfiles");
+        rail.pending.clear();
+        rail
+    };
+    let mut rail = open();
+    let lines = plain(&frame(&mut rail, 24, 30));
+    let other = row_of(&lines, "kilnworks");
+    mouse(&mut rail, Mouse::LeftClick(other as isize, 5));
+    assert_eq!(rail.menu, None);
+    assert!(effects(&rail).is_empty(), "the click only closes the menu");
+
+    for leave in [Mouse::Hover(0, 65535), Mouse::Hover(-1, 0)] {
+        let mut rail = open();
+        assert!(mouse(&mut rail, leave), "redraws");
+        assert_eq!(rail.menu, None);
+    }
+    let mut rail = open();
+    rail.handle_event(Event::Visible(false), NOW);
+    assert_eq!(rail.menu, None);
+    let mut rail = open();
+    press(&mut rail, BareKey::Esc, NOW);
+    assert_eq!(rail.menu, None);
+
+    // The border is part of the menu: clicking it keeps the menu open.
+    let mut rail = open();
+    let top = rail.menu_area.as_ref().unwrap().top;
+    mouse(&mut rail, Mouse::LeftClick(top as isize, 5));
+    assert!(rail.menu.is_some());
+}
+
+/// The menu closes when its agent goes away, and follows its target rather
+/// than a row when the list changes.
+#[test]
+fn menu_tracks_its_target() {
+    let mut rail = sample_rail();
+    open_menu_on(&mut rail, "codex");
+    rail.handle_event(Event::GlobalAttentionUpdate(global(vec![])), NOW);
+    assert_eq!(rail.menu, None);
+}
+
+/// The item under the pointer is highlighted.
+#[test]
+fn menu_highlights_the_hovered_item() {
+    let mut rail = sample_rail();
+    let lines = open_menu_on(&mut rail, "codex");
+    let row = row_of(&lines, "│ Mute");
+    assert!(mouse(&mut rail, Mouse::Hover(row as isize, 5)), "redraws");
+    let before = &frame(&mut rail, 24, 30)[row];
+    assert!(before.contains(&rail.palette.cursor), "{before:?}");
+    assert!(
+        !mouse(&mut rail, Mouse::Hover(row as isize, 9)),
+        "same item"
+    );
+}
+
+/// The menu fits the pane wherever it is opened, and does not open in a
+/// pane too small for it.
+#[test]
+fn menu_fits_every_pane_size() {
+    for (rows, cols) in [(24, 30), (10, 14), (7, 30), (3, 20), (24, 8), (6, 12)] {
+        for row in 0..rows {
+            let mut rail = sample_rail();
+            frame(&mut rail, rows, cols);
+            mouse(&mut rail, Mouse::RightClick(row as isize, 1));
+            assert_exact(&frame(&mut rail, rows, cols), rows, cols);
+            match &rail.menu_area {
+                Some(area) => {
+                    assert!(area.top + area.rows <= rows);
+                    if rows == 24 {
+                        assert!(
+                            row < area.top || row >= area.top + area.rows,
+                            "row {row} stays visible"
+                        );
+                    }
+                }
+                None => assert_eq!(rail.menu, None),
+            }
+        }
+    }
+}
+
+/// The preview item previews the clicked agent, and the live view makes way
+/// for a menu it would cover.
+#[test]
+fn menu_toggles_the_preview_and_is_not_covered_by_it() {
+    let mut rail = sample_rail();
+    rail.preview_enabled = true;
+    rail.handle_event(
+        Event::PermissionRequestResult(PermissionStatus::Granted),
+        NOW,
+    );
+    open_menu_on(&mut rail, "claude");
+    click_label(&mut rail, "Show preview");
+    frame(&mut rail, 24, 30);
+    assert_eq!(
+        rail.preview_region.as_ref().unwrap().key.1,
+        PaneId::Terminal(1)
+    );
+    assert!(rail.preview_sent.is_some());
+
+    let region_top = rail.preview_region.as_ref().unwrap().y;
+    mouse(&mut rail, Mouse::RightClick(region_top as isize, 5));
+    frame(&mut rail, 24, 30);
+    assert!(rail.menu_area.is_some());
+    assert_eq!(rail.preview_sent, None, "live view withdrawn");
+    mouse(&mut rail, Mouse::Hover(-1, 0));
+    frame(&mut rail, 24, 30);
+    assert!(rail.preview_sent.is_some(), "and shown again");
+
+    open_menu_on(&mut rail, "claude");
+    click_label(&mut rail, "Hide preview");
+    assert!(!rail.preview_on);
 }

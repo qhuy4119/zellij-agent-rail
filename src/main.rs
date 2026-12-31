@@ -1,4 +1,5 @@
 mod host;
+mod menu;
 mod model;
 mod palette;
 mod render;

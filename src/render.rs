@@ -5,9 +5,7 @@
 //!  ● larder               ◆2     current session: soft band, bold name
 //!  ◐ kilnworks            ◆1
 //!  · dotfiles                    running, attention unknown
-//!  exited
-//!  ↺ old-project                 click to resurrect
-//!  ↺ scratch       delete? y/n   while a delete waits for its answer
+//!  · scratch       delete? y/n   while a delete waits for its answer
 //! ──────────────────────────────
 //!  Agents                     3
 //!  ✻ claude   #2        4m ●    one row per agent
@@ -32,6 +30,9 @@
 //! overflows. Every row with a target registers a full-width hit region at
 //! its pane-content row.
 //!
+//! An open right-click menu replaces whole rows of the finished frame, next
+//! to the row that was clicked (`overlay_menu`).
+//!
 //! Small panes degrade: below `MIN_FULL_ROWS` rows the rail lists agents one
 //! row each with no sections, and below `NARROW_COLS` columns it becomes a
 //! strip of status glyphs.
@@ -40,6 +41,7 @@ use std::collections::BTreeMap;
 
 use zellij_tile::prelude::*;
 
+use crate::menu::{MenuAction, MenuArea, MenuTarget};
 use crate::model::{
     entry_key, reveal_scroll, Entry, EntryKey, Hit, Layout, PreviewRegion, Rail, Section,
     SessionRow,
@@ -490,7 +492,101 @@ pub fn render(rail: &mut Rail, rows: usize, cols: usize) -> String {
     // can scroll would let the wheel change it without changing the frame.
     rail.sessions_scroll = rail.sessions_scroll.min(rail.sessions_max_scroll);
     rail.agents_scroll = rail.agents_scroll.min(rail.agents_max_scroll);
-    out
+    overlay_menu(rail, out, rows, cols)
+}
+
+/// What the menu is about, for its top border.
+fn menu_title(rail: &Rail, target: &MenuTarget, confirming: bool) -> String {
+    match target {
+        MenuTarget::Agent(key) => rail.menu_entry(key).map_or(String::new(), |entry| {
+            let location = location_options(entry, &rail.current_session, None)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            format!("{} {location}", display_text(&entry_identity(entry)))
+                .trim()
+                .to_string()
+        }),
+        MenuTarget::Session(name) if confirming => {
+            let verb = if *name == rail.current_session {
+                "close"
+            } else {
+                "delete"
+            };
+            format!("{verb} {}?", display_text(name))
+        }
+        MenuTarget::Session(name) => display_text(name),
+        MenuTarget::Rail => "all agents".to_string(),
+    }
+}
+
+/// Draw the open menu over `out`: below the clicked row, else above it, so
+/// the row stays visible, else at the bottom. A pane too small for the menu
+/// closes it.
+fn overlay_menu(rail: &mut Rail, out: String, rows: usize, cols: usize) -> String {
+    rail.menu_area = None;
+    let Some(menu) = rail.menu.clone() else {
+        return out;
+    };
+    let items = rail.menu_items();
+    let height = items.len() + 2;
+    if items.is_empty() || rail.permission_denied || cols < NARROW_COLS || rows < height {
+        rail.menu = None;
+        return out;
+    }
+    let below = menu.anchor + 1;
+    let top = if below + height <= rows {
+        below
+    } else if menu.anchor >= height && menu.anchor < rows {
+        menu.anchor - height
+    } else {
+        rows - height
+    };
+
+    let palette = &rail.palette;
+    let rule = palette.rule.as_str();
+    let inner = cols - 2;
+    let title = menu_title(rail, &menu.target, menu.confirming);
+    let title = graphemes::truncate_end(&title, inner - 3, "…");
+    let fill = inner - 3 - graphemes::display_width(&title);
+    let mut drawn = vec![paint(
+        &[
+            sp("╭─ ", rule),
+            bold(title, &palette.muted),
+            sp(format!(" {}╮", "─".repeat(fill)), rule),
+        ],
+        &[],
+        cols,
+        None,
+    )];
+    for (index, (action, label)) in items.iter().enumerate() {
+        let color = match action {
+            MenuAction::AskEnd | MenuAction::End => &palette.needs,
+            _ => &palette.text,
+        };
+        let bg = (menu.hovered == Some(index)).then_some(palette.cursor.as_str());
+        drawn.push(format!(
+            "{}{}{}",
+            paint(&[sp("│", rule)], &[], 1, None),
+            paint(&[gap(1), sp(*label, color)], &[], inner, bg),
+            paint(&[sp("│", rule)], &[], 1, None),
+        ));
+    }
+    drawn.push(paint(
+        &[sp(format!("╰{}╯", "─".repeat(inner)), rule)],
+        &[],
+        cols,
+        None,
+    ));
+
+    let mut lines: Vec<String> = out.split('\n').map(str::to_string).collect();
+    lines.splice(top..top + height, drawn);
+    rail.menu_area = Some(MenuArea {
+        top,
+        rows: height,
+        items: items.into_iter().map(|(action, _)| action).collect(),
+    });
+    lines.join("\n")
 }
 
 // ----------------------------------------------------------------- agents
@@ -714,14 +810,20 @@ fn session_band(palette: &Palette, is_cursor: bool, current: bool) -> Option<Str
     }
 }
 
-/// Whether the delete question is pending for the exited session `name`.
+/// Whether the delete question is pending for session `name`.
 fn asks_delete(rail: &Rail, name: &str) -> bool {
     rail.pending_delete
         .as_ref()
         .is_some_and(|(pending, _)| pending == name)
 }
 
-fn session_row(session: &SessionRow, palette: &Palette, width: usize, is_cursor: bool) -> Row {
+fn session_row(
+    session: &SessionRow,
+    palette: &Palette,
+    width: usize,
+    is_cursor: bool,
+    asks_delete: bool,
+) -> Row {
     let (glyph, color) = match session.attention {
         Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
         None => (UNKNOWN_GLYPH, palette.muted.as_str()),
@@ -732,7 +834,9 @@ fn session_row(session: &SessionRow, palette: &Palette, width: usize, is_cursor:
     };
     let left = vec![gap(1), sp(glyph, color), gap(1), name];
     let mut right = Vec::new();
-    if let Some((_, counts)) = session.attention {
+    if asks_delete {
+        right.extend([gap(1), sp("delete? y/n", &palette.needs)]);
+    } else if let Some((_, counts)) = session.attention {
         let active = counts.needs_you + counts.failed + counts.done + counts.working;
         if active > 0 {
             right.push(gap(1));
@@ -746,14 +850,14 @@ fn session_row(session: &SessionRow, palette: &Palette, width: usize, is_cursor:
     Row {
         text: paint(&left, &right, width, bg.as_deref()),
         bg,
-        hit: (!session.current).then(|| Hit::Session {
+        hit: Some(Hit::Session {
             name: session.name.clone(),
         }),
     }
 }
 
 /// The Sessions section's rows, and the row holding the session cursor
-/// (`cursor` is its index among running, then exited sessions).
+/// (`cursor` is its index in the list).
 fn session_section_rows(
     rail: &Rail,
     width: usize,
@@ -770,7 +874,7 @@ fn session_section_rows(
             if is_cursor {
                 cursor_row = Some(index);
             }
-            session_row(s, palette, width, is_cursor)
+            session_row(s, palette, width, is_cursor, asks_delete(rail, &s.name))
         })
         .collect();
     if rows.is_empty() {
@@ -780,41 +884,6 @@ fn session_section_rows(
             width,
             None,
         )));
-    }
-    if !rail.resurrectable.is_empty() {
-        rows.push(Row::plain(paint(
-            &[gap(1), sp("exited", &palette.muted)],
-            &[],
-            width,
-            None,
-        )));
-        for (offset, name) in rail.resurrectable.iter().enumerate() {
-            let is_cursor = cursor == Some(running.len() + offset);
-            if is_cursor {
-                cursor_row = Some(rows.len());
-            }
-            let bg = session_band(palette, is_cursor, false);
-            let right = if asks_delete(rail, name) {
-                vec![gap(1), sp("delete? y/n", &palette.needs), gap(1)]
-            } else {
-                Vec::new()
-            };
-            rows.push(Row {
-                text: paint(
-                    &[
-                        gap(1),
-                        sp("↺", &palette.muted),
-                        gap(1),
-                        sp(display_text(name), &palette.muted),
-                    ],
-                    &right,
-                    width,
-                    bg.as_deref(),
-                ),
-                bg,
-                hit: Some(Hit::Session { name: name.clone() }),
-            });
-        }
     }
     (rows, cursor_row)
 }
@@ -1131,7 +1200,7 @@ fn render_full(rail: &mut Rail, rows: usize, cols: usize) -> String {
         lines.push(error);
     } else if footer {
         let hint = match (rail.selectable, rail.cursor_in_sessions()) {
-            (false, _) => "click to jump · scroll",
+            (false, _) => "click to jump · right: menu",
             (true, false) if rail.preview_enabled => "↵ jump · j/k · ⇥ · s/m/w/p",
             (true, false) => "↵ jump · j/k · ⇥ · s/m/w",
             (true, true) => "↵ switch · j/k · ⇥ · d delete",
@@ -1218,21 +1287,20 @@ fn one_row_agents(
 }
 
 /// Session rows of the glyph strip: a numbered status glyph per running
-/// session, then a muted `↺` per exited one that can be resurrected (or
-/// `y/n` while its deletion waits for an answer). One row per session, so
-/// `cursor` is also the cursor's row.
+/// session, or `y/n` while its deletion waits for an answer. One row per
+/// session, so `cursor` is also the cursor's row.
 fn strip_session_rows(
     rail: &Rail,
     palette: &Palette,
     cols: usize,
     cursor: Option<usize>,
 ) -> Vec<Row> {
-    let running = rail.session_rows();
-    let mut rows: Vec<Row> = running
+    rail.session_rows()
         .iter()
         .enumerate()
         .map(|(index, session)| {
             let (glyph, color) = match session.attention {
+                _ if asks_delete(rail, &session.name) => ("y/n", palette.needs.as_str()),
                 Some((status, _)) => (status_glyph(status, 0), palette.status(status)),
                 None => (UNKNOWN_GLYPH, palette.muted.as_str()),
             };
@@ -1248,32 +1316,12 @@ fn strip_session_rows(
                     bg.as_deref(),
                 ),
                 bg,
-                hit: (!session.current).then(|| Hit::Session {
+                hit: Some(Hit::Session {
                     name: session.name.clone(),
                 }),
             }
         })
-        .collect();
-    for (offset, name) in rail.resurrectable.iter().enumerate() {
-        let index = running.len() + offset;
-        let bg = session_band(palette, cursor == Some(index), false);
-        let mark = if asks_delete(rail, name) {
-            sp("y/n", &palette.needs)
-        } else {
-            sp("↺", &palette.muted)
-        };
-        rows.push(Row {
-            text: paint(
-                &[sp(format!("{:>2}", index + 1), &palette.muted), mark],
-                &[],
-                cols,
-                bg.as_deref(),
-            ),
-            bg,
-            hit: Some(Hit::Session { name: name.clone() }),
-        });
-    }
-    rows
+        .collect()
 }
 
 /// A strip of glyphs for very narrow panes: the session glyphs, a rule,
