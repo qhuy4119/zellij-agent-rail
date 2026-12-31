@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use zellij_tile::prelude::*;
 
-use crate::host::{delete_plan, DeletePlan, HostAction, HostReply, PreviewView};
+use crate::host::{
+    attached_clients, delete_plan, format_names, parse_names, ready_session, DeletePlan,
+    HostAction, HostReply, PreviewView,
+};
 use crate::model::{
     most_urgent, next_urgent, reveal_scroll, Config, Entry, Hit, Rail, RailCommand, Section,
     DELETED_HIDDEN_MS, DELETE_CONFIRM_MS, NOTICE_MS, SESSION_LIST_INTERVAL_MS,
@@ -2552,6 +2555,94 @@ fn the_cache_names_agents_the_inventory_cannot() {
     );
 }
 
+/// A rail started after an agent of another session was seen still names it,
+/// from the names an earlier rail saved. A pane that never reported a status
+/// does not get a saved name.
+#[test]
+fn a_new_rail_names_agents_from_saved_names() {
+    let mut first = rail_with(vec![in_session(
+        "other",
+        agent(5, "pi", AttentionStatus::Working),
+    )]);
+    let saved = first.take_new_names().expect("a new name");
+    assert_eq!(first.take_new_names(), None, "saved once");
+
+    let mut second = Rail::default();
+    second.known_names = saved;
+    second.known_names.insert(
+        ("other".to_string(), PaneId::Terminal(6)),
+        "claude".to_string(),
+    );
+    let failed = attention(AttentionStatus::Failed, None, None, "");
+    second.handle_event(
+        Event::GlobalAttentionUpdate(global(vec![
+            in_session("other", item(5, "Tab #1", "t5", idle_after_report())),
+            in_session("other", item(6, "Tab #1", "t6", failed)),
+        ])),
+        NOW,
+    );
+    let named = entry_of(&second, "other", 5).expect("listed");
+    assert_eq!(named.app.as_deref(), Some("pi"));
+    assert_eq!(entry_of(&second, "other", 6).unwrap().app, None);
+    assert_eq!(second.take_new_names(), None, "nothing new to save");
+}
+
+/// Nothing is saved under an empty session name.
+#[test]
+fn names_wait_for_the_session_name() {
+    let mut rail = Rail::default();
+    inventory(
+        &mut rail,
+        vec![terminal_pane(1, idle_after_report(), &[Some("claude")])],
+        NOW,
+    );
+    assert_eq!(rail.take_new_names(), None);
+    rail.handle_event(
+        Event::SessionUpdate(vec![session_info("main", true)], vec![]),
+        NOW,
+    );
+    let names = rail.take_new_names().expect("saved once named");
+    assert!(names.keys().all(|(session, _)| session == "main"));
+}
+
+/// Saved names survive the file format; old and damaged lines are dropped.
+#[test]
+fn saved_names_round_trip() {
+    let key = |session: &str, pane_id| (session.to_string(), pane_id);
+    let names = BTreeMap::from([
+        (
+            key("my session", PaneId::Terminal(5)),
+            (NOW, "pi".to_string()),
+        ),
+        (key("b", PaneId::Plugin(2)), (NOW, "claude".to_string())),
+    ]);
+    let text = format_names(&names);
+    assert_eq!(parse_names(&text, NOW + 1000), names);
+    assert!(parse_names(&text, NOW + 31 * 86_400_000).is_empty());
+    assert_eq!(parse_names(&format!("junk\n1\t2\n{text}"), NOW), names);
+    let bad = BTreeMap::from([(key("a\tb", PaneId::Terminal(1)), (NOW, "x".to_string()))]);
+    assert_eq!(format_names(&bad), "");
+}
+
+#[test]
+fn closing_moves_to_a_session_in_the_fresh_list() {
+    let mut other = session_info("other", false);
+    other.connected_clients = 2;
+    let list = Ok(SessionListSnapshot {
+        live_sessions: vec![session_info("main", true), other],
+        resurrectable_sessions: vec![],
+    });
+    assert_eq!(attached_clients("other", &list), 2);
+    assert_eq!(attached_clients("gone", &list), 0);
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        ready_session(&names(&["starting", "other"]), &list).as_deref(),
+        Some("other")
+    );
+    assert_eq!(ready_session(&names(&["starting"]), &list), None);
+    assert_eq!(attached_clients("other", &Err("no".to_string())), 0);
+}
+
 /// An idle agent of another session, whose attention no longer names its
 /// app, with no reported start of its own.
 fn foreign_idle(session: &str, pane: u32) -> (String, AttentionItem) {
@@ -4330,7 +4421,7 @@ fn current_session_menu_renames_and_closes() {
         effects(&rail),
         vec![HostAction::CloseOwnSession {
             name: "main".into(),
-            switch_to: Some("dotfiles".into()),
+            others: vec!["dotfiles".into(), "kilnworks".into()],
         }]
     );
 
@@ -4342,7 +4433,7 @@ fn current_session_menu_renames_and_closes() {
         effects(&alone),
         vec![HostAction::CloseOwnSession {
             name: "main".into(),
-            switch_to: None,
+            others: vec![],
         }]
     );
 }

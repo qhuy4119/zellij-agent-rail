@@ -23,6 +23,9 @@ impl AttentionRail {
     /// which may queue further actions. Returns whether a reply changed the
     /// view.
     fn flush_host_actions(&mut self) -> bool {
+        if let Some(names) = self.state.take_new_names() {
+            host::save_agent_names(&names);
+        }
         let mut redraw = false;
         while !self.state.pending.is_empty() {
             for action in std::mem::take(&mut self.state.pending) {
@@ -41,6 +44,7 @@ impl ZellijPlugin for AttentionRail {
         let permissions = config.permissions();
         let events = config.event_types();
         self.state.configure(config);
+        self.state.known_names = host::load_agent_names();
         self.state.own_plugin_id = Some(get_plugin_ids().plugin_id);
         // Stay selectable until permissions are granted, otherwise the
         // permission prompt cannot be focused to approve it.

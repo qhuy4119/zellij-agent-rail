@@ -246,12 +246,10 @@ impl Rail {
             (MenuAction::Open, MenuTarget::Session(name)) => self.activate(&Hit::Session { name }),
             (MenuAction::Rename, _) => self.pending.push(HostAction::StartRename),
             (MenuAction::End, MenuTarget::Session(name)) if name == self.current_session => {
-                let switch_to = self
-                    .session_targets()
-                    .into_iter()
-                    .find(|other| *other != name);
+                let mut others = self.session_targets();
+                others.retain(|other| *other != name);
                 self.pending
-                    .push(HostAction::CloseOwnSession { name, switch_to });
+                    .push(HostAction::CloseOwnSession { name, others });
             }
             (MenuAction::End, MenuTarget::Session(name)) => self.delete_session(&name),
             (action, MenuTarget::Agent(key)) => self.run_agent_action(action, key),

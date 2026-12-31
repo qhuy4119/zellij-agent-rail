@@ -55,7 +55,7 @@ use std::hash::{Hash, Hasher};
 
 use zellij_tile::prelude::*;
 
-use crate::host::{HostAction, HostReply, PreviewView};
+use crate::host::{AgentNames, HostAction, HostReply, PreviewView};
 use crate::menu::{Menu, MenuArea, MenuTarget};
 use crate::palette::Palette;
 use crate::status::{status_rank, SPINNER};
@@ -155,6 +155,9 @@ pub struct Animation {
     /// Earliest time (Unix ms) at which a visible elapsed-time label changes.
     pub next_label_change: Option<u64>,
 }
+
+/// Name of an agent that does not give one.
+const GENERIC_AGENT: &str = "agent";
 
 /// How long a delete confirmation waits for its answer.
 pub const DELETE_CONFIRM_MS: u64 = 5000;
@@ -429,6 +432,10 @@ pub struct Rail {
     /// (session, pane id): the app name they reported. Reconciled against
     /// attention items and the current session's pane inventory.
     pub agent_cache: BTreeMap<(String, PaneId), String>,
+    /// Names learned by this and earlier rails. Zellij starts a new rail
+    /// whenever a client attaches, and the attention of an agent the user
+    /// has seen no longer names its app.
+    pub known_names: AgentNames,
 
     /// The agents list, rebuilt whenever its inputs change.
     entries: Vec<Entry>,
@@ -1033,6 +1040,7 @@ impl Rail {
             self.session_named = true;
             if current.name != self.current_session {
                 self.set_current_session(&current.name);
+                self.reconcile_agent_cache();
                 self.rebuild_entries();
             }
         }
@@ -1104,7 +1112,8 @@ impl Rail {
     fn agent_name(&self, key: &EntryKey, reported: Option<String>) -> String {
         reported
             .or_else(|| self.agent_cache.get(key).cloned())
-            .unwrap_or_else(|| "agent".to_string())
+            .or_else(|| self.known_names.get(key).cloned())
+            .unwrap_or_else(|| GENERIC_AGENT.to_string())
     }
 
     fn reconcile_agent_cache(&mut self) {
@@ -1134,9 +1143,36 @@ impl Rail {
                 // attention but stays listed while it has a remembered
                 // status; only the cache still knows what it is.
                 cache.insert(key, app.clone());
+            } else if item.attention.remembered.is_some() {
+                // Only a pane that reported its own status has a remembered
+                // one, so a known name still belongs to it.
+                if let Some(app) = self.known_names.get(&key) {
+                    cache.insert(key, app.clone());
+                }
             }
         }
         self.agent_cache = cache;
+    }
+
+    /// Names learned since the last call, to be saved for rails started
+    /// later. A hidden rail leaves this to the one shown.
+    pub fn take_new_names(&mut self) -> Option<AgentNames> {
+        // Until the session's own name is known its panes have none to be
+        // saved under.
+        if self.hidden || self.current_session.is_empty() {
+            return None;
+        }
+        let new: AgentNames = self
+            .agent_cache
+            .iter()
+            .filter(|(key, app)| *app != GENERIC_AGENT && self.known_names.get(*key) != Some(*app))
+            .map(|(key, app)| (key.clone(), app.clone()))
+            .collect();
+        if new.is_empty() {
+            return None;
+        }
+        self.known_names.extend(new.clone());
+        Some(new)
     }
 
     // ---------------------------------------------------------- sessions
@@ -1385,7 +1421,7 @@ impl Rail {
                         .get(&(session.clone(), item.pane_id))
                         .cloned()
                 })
-                .or_else(|| reporting.map(|_| "agent".to_string()));
+                .or_else(|| reporting.map(|_| GENERIC_AGENT.to_string()));
             let is_agent = app.is_some();
 
             // The remembered completion supplements the live state, never

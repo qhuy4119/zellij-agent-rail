@@ -41,6 +41,11 @@ the end of a hover freeze, a delete question's expiry or a bottom-row
 message's expiry whenever one is pending, even in a hidden tab.
 One wasm runs on Linux and Windows alike.
 
+The rail keeps one file, `agent-names.tsv` in the plugin's own folder under
+Zellij's cache directory: the app name of each agent it has seen, by session
+and pane. Zellij starts a new rail each time you attach to a session and
+does not repeat the name of an agent you have already looked at.
+
 ## Build
 
 Requires Rust with the `wasm32-wasip1` target:
@@ -225,16 +230,19 @@ pane at least 12 columns wide and tall enough for its items. It is available
 while the rail is not focusable, which is the default: with
 `selectable "true"` Zellij opens its own pane menu on a right click instead.
 
-**Rename…** starts Zellij's own rename prompt: type in the session name
-shown in the tab bar, and press Enter. Zellij applies the name whenever that
+**Rename…** starts Zellij's own rename prompt in the tab bar. It starts with
+the current name, so delete that first, then type and press Enter. Zellij applies the name whenever that
 prompt is left, so with custom keybinds make sure the `renamesession` mode
 has `bind "Esc" { UndoRenameSession; SwitchToMode "Normal"; }` to cancel.
 Zellij lets a plugin rename only the session it runs in; to rename another
 session, switch to it first.
 
 **Delete…** ends the session with everything running in it and removes its
-saved state. **Close…** ends the session you are in and moves you to another
-one if there is one; its saved state stays, so it can be resurrected.
+saved state. **Close…** moves you to another session, if there is one, and
+then ends the one you were in; if no other session is ready, or you do not
+arrive there within 5 seconds, the session is kept. Its saved state stays, so it can be resurrected if
+Zellij had saved it: Zellij saves a session periodically, so one closed
+shortly after it started may be gone.
 
 If you deny the permissions, the rail says so; focus it and reload the
 plugin (or restart the session) to be asked again.
@@ -270,8 +278,8 @@ shows that remembered status, so right after `rail-seen`, jumping to the
 agent or `rail-seen-all` its row still shows `●`, `◐`, `✓` or `×`, while its
 session's row, which counts only current statuses, can show `○`. Marking it
 seen again once its current status is idle (a second `rail-seen` or jump)
-makes Zellij forget the remembered status: the row then shows `○`, and a
-pane that is not an agent leaves the list. `rail-seen-all` never forgets
+makes Zellij forget the remembered status: the row then shows `○`, or leaves
+the list if it is not an agent or is in another session. `rail-seen-all` never forgets
 remembered statuses. A muted agent shows `⊘` and is never
 treated as urgent. A watch makes Zellij report the pane when its command
 finishes, exits or goes quiet; it stays armed until you turn it off.
